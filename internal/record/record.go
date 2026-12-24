@@ -83,8 +83,8 @@ func (r *Recorder) Frame(b []byte, sent bool) {
 	if r == nil {
 		return
 	}
-	kept := b[:min(len(b), snapLen)]
-	if n := headers(b); n < len(b) {
+	n, whole := headers(b)
+	if !whole {
 		r.mu.Lock()
 		r.traffic++
 		enough := r.traffic > maxTraffic
@@ -92,8 +92,8 @@ func (r *Recorder) Frame(b []byte, sent bool) {
 		if enough {
 			return
 		}
-		kept = b[:n]
 	}
+	kept := b[:min(n, snapLen)]
 	now := uint64(time.Now().UnixMicro())
 	out := binary.LittleEndian.AppendUint32(nil, 0) // the only port
 	out = binary.LittleEndian.AppendUint32(out, uint32(now>>32))
@@ -108,35 +108,35 @@ func (r *Recorder) Frame(b []byte, sent bool) {
 	r.write(blockPacket, options(out, option{2, binary.LittleEndian.AppendUint32(nil, direction)}), maxFrames)
 }
 
-// headers returns the length of a frame's headers, or all of it if crashcart
-// learns from the contents: ARP, an announcement, ICMPv6, DHCP or TFTP.
-func headers(b []byte) int {
+// headers returns the length of a frame's headers, or of the whole frame if
+// crashcart learns from the contents: ARP, an announcement, ICMPv6, DHCP or TFTP.
+func headers(b []byte) (n int, whole bool) {
 	f, ok := frame.Parse(b)
 	if !ok {
-		return len(b)
+		return len(b), true
 	}
-	start := len(b) - len(f.Payload)
+	n = len(b) - len(f.Payload)
 	switch f.Type {
 	case 0, frame.TypeARP, frame.TypeLLDP, frame.TypeEAP:
-		return len(b)
+		return len(b), true
 	case frame.TypeIPv4, frame.TypeIPv6:
 	default:
-		return start
+		return n, false
 	}
 	ip, ok := frame.ParseIP(f)
 	if !ok {
-		return start
+		return n, false
 	}
 	udp, _ := frame.ParseUDP(ip)
 	if ip.Protocol == frame.ProtoICMPv6 || isBoot(udp.SrcPort) || isBoot(udp.DstPort) {
-		return len(b)
+		return len(b), true
 	}
 	if f.Type == frame.TypeIPv6 {
-		start += 40
+		n += 40
 	} else {
-		start += int(f.Payload[0]&0x0f) * 4
+		n += int(f.Payload[0]&0x0f) * 4
 	}
-	return min(len(b), start+8) // with the ports
+	return n + min(8, len(ip.Payload)), false // with the ports; a later fragment has none
 }
 
 func isBoot(port uint16) bool { return port >= 67 && port <= 69 }

@@ -87,6 +87,8 @@ func TestHeaders(t *testing.T) {
 	ping := ft.RouterAdvert()
 	talk := bytes.Clone(ping)
 	talk[20] = frame.ProtoUDP
+	fragment := chat(70)
+	fragment[21] = 1
 	const all = -1
 	for name, tt := range map[string]struct {
 		frame []byte
@@ -95,10 +97,12 @@ func TestHeaders(t *testing.T) {
 		"DHCP to everyone": {ft.Asks(), all}, "DHCP to one": {offer, all}, "ARP": {ft.ARP(true, ft.Machine, ft.Server, "192.0.2.1", "192.0.2.5"), all},
 		"spanning tree": {ft.BPDU(), all}, "ICMPv6": {ping, all}, "cut off": {[]byte{1, 2}, all},
 		"traffic": {chat(70), 42}, "traffic to everyone": {everyone, 42}, "tagged traffic": {ft.Tagged(7, chat(70)), 46}, "IPv6 traffic": {talk, 62},
+		"no more than headers": {chat(0), 42}, "the rest of a packet": {fragment, 34},
 		"PPPoE": {ft.Ethernet(ft.Machine, ft.Server, 0x8864, chat(70)), 14}, "not really IP": {ft.Ethernet(ft.Machine, ft.Server, frame.TypeIPv4, chat(70)), 14},
 	} {
-		if got := headers(tt.frame); got != tt.want && (tt.want != all || got != len(tt.frame)) {
-			t.Errorf("%s: %d of %d", name, got, len(tt.frame))
+		got, whole := headers(tt.frame)
+		if whole != (tt.want == all) || whole && got != len(tt.frame) || !whole && got != tt.want {
+			t.Errorf("%s: %d of %d, %v", name, got, len(tt.frame), whole)
 		}
 	}
 }
