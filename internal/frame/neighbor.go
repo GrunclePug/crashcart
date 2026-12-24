@@ -43,13 +43,13 @@ func ParseNeighbor(f Frame) (Neighbor, bool) {
 	}
 	n.MAC = f.Src
 	mac := n.MAC.String()
-	n.Card = n == Neighbor{Protocol: "LLDP", MAC: n.MAC, Name: mac, Port: mac}
+	n.Card = n == Neighbor{Protocol: "LLDP", MAC: n.MAC, Name: mac, Port: mac, Card: true}
 	return n, ok
 }
 
 // parseLLDP parses an LLDP data unit (IEEE 802.1AB).
 func parseLLDP(b []byte) (Neighbor, bool) {
-	n := Neighbor{Protocol: "LLDP"}
+	n := Neighbor{Protocol: "LLDP", Card: true} // until it says more
 	vlanNames := map[int]string{}
 	var chassis string
 	seen := 0 // chassis ID, port ID and TTL come first, in this order
@@ -92,6 +92,7 @@ func parseLLDP(b []byte) (Neighbor, bool) {
 		case 6:
 			n.Description = text(v)
 		case 7:
+			n.Card = false
 			if length >= 4 {
 				enabled := binary.BigEndian.Uint16(v[2:4])
 				n.HasRoles = enabled != 0

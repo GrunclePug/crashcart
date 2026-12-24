@@ -78,7 +78,7 @@ func (f *Fetcher) latestArcus(ctx context.Context, cfg selfupdate.Config, releas
 	f.Say("Downloaded arcus %s.", version)
 	others, _ := os.ReadDir(releases)
 	for _, o := range others {
-		if o.Name() != version.String() {
+		if _, ok := selfupdate.ParseVersion(o.Name()); ok && o.Name() != version.String() {
 			os.RemoveAll(filepath.Join(releases, o.Name()))
 		}
 	}

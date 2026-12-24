@@ -40,6 +40,26 @@ const (
 
 var isoName = regexp.MustCompile(`archlinux-\d{4}\.\d{2}\.\d{2}-x86_64\.iso`)
 
+// The directories crashcart makes in its cache. It deletes only those, as
+// somebody may keep an ISO there.
+var (
+	isoDir   = regexp.MustCompile(`^archlinux-\d{4}\.\d{2}\.\d{2}-x86_64$`)
+	newDir   = regexp.MustCompile(`^\.new-\d+$`)
+	givenDir = regexp.MustCompile(`^given-\d+$`)
+)
+
+// directories returns the directories in dir with such a name.
+func directories(dir string, name *regexp.Regexp) []string {
+	entries, _ := os.ReadDir(dir)
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() && name.MatchString(e.Name()) {
+			out = append(out, filepath.Join(dir, e.Name()))
+		}
+	}
+	return out
+}
+
 // Progress reports a download or a check: done of total bytes, total 0 if
 // unknown.
 type Progress func(what string, done, total int64)
@@ -111,8 +131,7 @@ func (f *Fetcher) latestISO(ctx context.Context, images string) (string, error) 
 	if err := os.Rename(files, dir); err != nil {
 		return "", err
 	}
-	old, _ := filepath.Glob(filepath.Join(images, "archlinux-*"))
-	for _, o := range old {
+	for _, o := range directories(images, isoDir) {
 		if o != dir {
 			os.RemoveAll(o)
 		}
@@ -123,9 +142,7 @@ func (f *Fetcher) latestISO(ctx context.Context, images string) (string, error) 
 // Clean deletes the unfinished and temporary files of a killed session from a
 // cache directory, and reports whether there were any.
 func Clean(dir string) (bool, error) {
-	fresh, _ := filepath.Glob(filepath.Join(dir, "iso", ".new-*"))
-	given, _ := filepath.Glob(filepath.Join(dir, "given-*"))
-	left := append(fresh, given...)
+	left := append(directories(filepath.Join(dir, "iso"), newDir), directories(dir, givenDir)...)
 	for _, d := range left {
 		if err := os.RemoveAll(d); err != nil {
 			return true, err
@@ -176,7 +193,7 @@ func exists(path string) bool {
 // newest returns the last directory in dir by name, which for ISOs is the
 // newest.
 func newest(dir string) string {
-	dirs, _ := filepath.Glob(filepath.Join(dir, "archlinux-*"))
+	dirs := directories(dir, isoDir)
 	if len(dirs) == 0 {
 		return ""
 	}
@@ -364,6 +381,10 @@ func dearmor(b []byte) ([]byte, error) {
 	return out, nil
 }
 
+// notFound matches what bsdtar says if a file isn't in the image and nothing
+// else is wrong.
+var notFound = regexp.MustCompile(`^bsdtar: \S+: Not found in archive\n(bsdtar: Error exit delayed [^\n]*\n)?$`)
+
 // extract writes the network boot files of an ISO into dir, under their paths
 // in it. It takes their contents only: the ISO's own modes would make the
 // directories read-only.
@@ -385,7 +406,7 @@ func extract(ctx context.Context, iso, dir string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err != nil && name == rootSigFile && strings.Contains(stderr.String(), "Not found in archive") { // not built for network boot
+		if err != nil && name == rootSigFile && notFound.MatchString(stderr.String()) { // not built for network boot
 			return os.Remove(path)
 		}
 		if err != nil {

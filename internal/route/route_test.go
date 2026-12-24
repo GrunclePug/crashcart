@@ -87,11 +87,11 @@ func TestOverlaps(t *testing.T) {
 	}
 }
 
-func TestOver(t *testing.T) {
+func TestOnlyOver(t *testing.T) {
 	routes := table(t, sample)
-	for a, want := range map[string]string{"10.42.3.53": "eth0", "10.9.9.9": "tun0", "192.168.1.1": "wlan0", "192.0.2.53": ""} {
+	for a, want := range map[string]string{"10.42.3.53": "", "10.9.9.9": "tun0", "192.168.1.1": "wlan0", "192.0.2.53": ""} {
 		for _, dev := range []string{"eth0", "tun0", "wlan0"} {
-			if got := routes.Over(netip.MustParseAddr(a), dev); got != (dev == want) {
+			if got := routes.OnlyOver(netip.MustParseAddr(a), dev); got != (dev == want) {
 				t.Errorf("%s over %s: %v", a, dev, got)
 			}
 		}

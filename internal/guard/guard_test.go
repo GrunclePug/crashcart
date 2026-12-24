@@ -34,6 +34,7 @@ func TestCheck(t *testing.T) {
 		{"lldp without roles", ft.LLDP(ft.LLDPOptions{Name: "sw1"}), "without saying what it is"},
 		{"lldp host", ft.LLDP(ft.LLDPOptions{Roles: true, Enabled: 1 << 7}), ""},
 		{"network card", frame.Announce(ft.Machine), ""},
+		{"bare lldp with an empty list of roles", ft.LLDP(ft.LLDPOptions{Bare: true, Roles: true}), "without saying what it is"},
 		{"bare lldp", ft.LLDP(ft.LLDPOptions{Bare: true}), ""},
 		{"lldp switch that gives only its MAC and a VLAN", ft.LLDP(ft.LLDPOptions{Bare: true, VLAN: 20}), "without saying what it is"},
 		{"lldp switch that enabled no role", ft.LLDP(ft.LLDPOptions{Roles: true, Name: "sw1"}), "without saying what it is"},

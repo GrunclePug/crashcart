@@ -339,7 +339,7 @@ func trySweep(unlikely bool, block netip.Prefix, hosts []byte, yield func(Candid
 	subnets := 1 << (24 - block.Bits())
 	perSubnet, what := len(hosts), "gateways in "
 	if perSubnet == 0 {
-		perSubnet, what = 254, ""
+		perSubnet, what = 256, "" // .0 and .255 too: in a larger subnet they are addresses like any other
 	}
 	whole := time.Duration(subnets*perSubnet/perSecond) * time.Second
 	label := fmt.Sprintf("trying %s%s, which takes about %v", what, block, whole)
@@ -348,7 +348,7 @@ func trySweep(unlikely bool, block netip.Prefix, hosts []byte, yield func(Candid
 		a := first
 		a[1], a[2] = byte((base+i)>>8), byte(base+i)
 		for h := range perSubnet {
-			a[3] = byte(h + 1)
+			a[3] = byte(h)
 			if len(hosts) > 0 {
 				a[3] = hosts[h]
 			}

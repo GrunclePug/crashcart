@@ -97,16 +97,19 @@ func (t Table) Overlaps(p netip.Prefix, dev string) (Route, bool) {
 	return Route{}, false
 }
 
-// Over reports whether the most specific route to a, not counting default
-// routes, is over dev.
-func (t Table) Over(a netip.Addr, dev string) bool {
-	best := Route{Dst: netip.PrefixFrom(a, catchAll)}
+// OnlyOver reports whether there is a route to a over dev and none elsewhere,
+// not counting default routes.
+func (t Table) OnlyOver(a netip.Addr, dev string) bool {
+	found := false
 	for _, r := range t {
-		if r.Dst.Contains(a) && r.Dst.Bits() > best.Dst.Bits() {
-			best = r
+		if r.Dst.Bits() > catchAll && r.Dst.Contains(a) {
+			if r.Dev != dev {
+				return false
+			}
+			found = true
 		}
 	}
-	return best.Dev == dev
+	return found
 }
 
 // Internet returns the interface of a default route that isn't dev.

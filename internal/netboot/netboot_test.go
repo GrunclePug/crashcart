@@ -102,7 +102,11 @@ func TestUnreadableSignature(t *testing.T) {
 	}
 	e := teststub.New(t)
 	e.WriteLogged("bsdtar", `case "$*" in
-*`+rootSigFile+`*) echo "bsdtar: Truncated input file" >&2; exit 1 ;;
+*`+rootSigFile+`*)
+	echo "bsdtar: Truncated input file" >&2
+	echo "bsdtar: `+rootSigFile+`: Not found in archive" >&2
+	echo "bsdtar: Error exit delayed from previous errors." >&2
+	exit 1 ;;
 esac
 exec `+bsdtar+` "$@"`)
 	e.PrependPATH()
@@ -112,16 +116,17 @@ exec `+bsdtar+` "$@"`)
 }
 
 func TestClean(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "cache[1]")
 	if found, err := Clean(dir); found || err != nil {
 		t.Errorf("empty: %v, %v", found, err)
 	}
 	kept := filepath.Join(dir, "iso", "archlinux-2026.12.01-x86_64", kernelFile)
+	own, other := filepath.Join(dir, "given-local.iso"), filepath.Join(filepath.Dir(dir), "cache1", "given-1", "x")
 	fresh, given := filepath.Join(dir, "iso", ".new-1", "x"), filepath.Join(dir, "given-1", "x")
-	for _, f := range []string{kept, fresh, given} {
+	for _, f := range []string{kept, own, other, fresh, given} {
 		write(t, f, "")
 	}
-	if found, err := Clean(dir); !found || err != nil || !exists(kept) || exists(filepath.Dir(fresh)) || exists(filepath.Dir(given)) {
+	if found, err := Clean(dir); !found || err != nil || !exists(kept) || !exists(own) || !exists(other) || exists(filepath.Dir(fresh)) || exists(filepath.Dir(given)) {
 		t.Errorf("got %v, %v", found, err)
 	}
 }

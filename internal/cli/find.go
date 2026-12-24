@@ -210,7 +210,7 @@ func vitals(routes route.Table, dev string) map[netip.Addr]string {
 	for _, file := range []string{"/etc/resolv.conf", "/run/NetworkManager/no-stub-resolv.conf"} {
 		b, _ := os.ReadFile(file)
 		for _, a := range nameservers(string(b)) {
-			if !routes.Over(a, dev) { // or it is what the cable leads to
+			if !routes.OnlyOver(a, dev) { // or it is what the cable leads to
 				out[a] = "this laptop's DNS server"
 			}
 		}
