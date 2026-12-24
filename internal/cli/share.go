@@ -23,7 +23,7 @@ import (
 
 // share is 'crashcart share'.
 func share(ctx context.Context, u *ui, iface string, _ []string) (err error) {
-	if err := needs(sudo, nmcli, ip, dnsmasq, firewall); err != nil {
+	if err := needs(sudo, nmcli, ip, dnsmasq, firewall()); err != nil {
 		return err
 	}
 	p, err := port.Pick(iface)
@@ -73,11 +73,11 @@ func pickAddress(ctx context.Context, u *ui, p port.Port) (address netip.Prefix,
 		}
 		u.say("This laptop has no internet connection to share: the machine will get an address, and nothing else.")
 	}
-	sayFirewall(u, p, online)
 	subnet, err := routes.FreeSubnet(p.Name)
 	if err != nil {
 		return address, nil, err
 	}
+	sayFirewall(u, p, subnet, online)
 	return netip.PrefixFrom(subnet.Addr().Next(), subnet.Bits()), routes.On(p.Name), nil
 }
 
@@ -235,30 +235,29 @@ func (c *clients) packet(p packet.Packet) {
 var ufwConf = "/etc/ufw/ufw.conf"
 
 // sayFirewall shows how to get the machine past a firewall on the laptop.
-// NetworkManager only does so itself where it uses iptables too, as on Ubuntu.
-func sayFirewall(u *ui, p port.Port, online bool) {
+// NetworkManager only does so itself where it uses iptables too, as on Ubuntu,
+// and not for what boot adds.
+func sayFirewall(u *ui, p port.Port, subnet netip.Prefix, online bool) {
 	var names, rules []string
-	if b, err := os.ReadFile(ufwConf); err == nil && slices.Contains(strings.Fields(string(b)), "ENABLED=yes") {
+	if b, err := os.ReadFile(ufwConf); err == nil && slices.Contains(strings.Split(string(b), "\n"), "ENABLED=yes") {
 		names = append(names, "ufw")
-		rules = append(rules, "INPUT -i")
+		rules = append(rules, "INPUT -i %s -p udp --dport 67", "INPUT -i %s -s "+subnet.String())
 	}
 	// Docker drops what it doesn't know that the laptop forwards. That
 	// outlives Docker itself, as docker0 does.
-	if _, err := net.InterfaceByName("docker0"); err == nil {
+	if _, err := net.InterfaceByName("docker0"); err == nil && online {
 		names = append(names, "Docker")
-	} else if len(names) == 0 {
+	}
+	if len(names) == 0 {
 		return
 	}
 	if online {
-		rules = append(rules, "FORWARD -i", "FORWARD -o")
-	}
-	if len(rules) == 0 {
-		return
+		rules = append(rules, "FORWARD -i %s -s "+subnet.String(), "FORWARD -o %s -d "+subnet.String())
 	}
 	var commands strings.Builder
 	for _, r := range rules {
-		fmt.Fprintf(&commands, "\n  sudo iptables -I %s %s -j ACCEPT", r, p.Name)
+		fmt.Fprintf(&commands, "\n  sudo iptables -I "+r+" -j ACCEPT", p.Name)
 	}
-	u.say("The firewall of %s may block the machine. If it gets no further, this lets it through until the next reboot:%s",
+	u.say("The firewall of %s may block the machine. If it gets no further, this lets it through until the next reboot; with -D instead of -I it ends that:%s",
 		strings.Join(names, " or "), commands.String())
 }

@@ -1,10 +1,12 @@
 package rootside
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -101,47 +103,71 @@ func TestFindIPXE(t *testing.T) {
 
 // TestForwarding puts IP forwarding back after NetworkManager turned it on.
 func TestForwarding(t *testing.T) {
-	old := sysctls
-	t.Cleanup(func() { sysctls = old })
-	for _, tt := range []struct{ name, before, now, want string }{
-		{"off before", "all=0 default=0 eth0=0 virbr0=1", "all=1 default=1 eth0=1 virbr0=1", "all=0 virbr0=1"},
-		{"on before", "all=1 eth0=1", "all=1 eth0=1", ""},
-		{"still off", "all=0 eth0=0", "all=0 eth0=1", ""}, // only the port's: NetworkManager 1.54
-		{"Docker came", "all=0 eth0=0", "all=1 eth0=1 docker0=1", ""},
-		{"an interface went", "all=0 eth0=0 usb0=1", "all=1 eth0=1", "all=0"},
+	oldSysctls, oldDevices, oldPIDs := sysctls, devices, pids
+	t.Cleanup(func() { sysctls, devices, pids = oldSysctls, oldDevices, oldPIDs })
+	for _, tt := range []struct{ name, before, now, busy, want string }{
+		{"off before", "all=0 default=0 eth0=0 virbr0=1", "all=1 default=1 eth0=1 virbr0=1", "virbr0 bridge", "all=0 redirects=x virbr0=1"},
+		{"a hotspot came up", "all=0 eth0=0 wlan0=0", "all=1 eth0=1 wlan0=1", "wlan0 shared", ""},
+		{"its own is still there", "all=0 eth0=0 wlan0=0", "all=1 eth0=1 wlan0=1", "eth0 shared", "all=0 redirects=x"},
+		{"on before", "all=1 eth0=1", "all=1 eth0=1", "", ""},
+		{"still off", "all=0 eth0=0", "all=0 eth0=1", "", ""}, // only the port's: NetworkManager 1.54
+		{"Docker came", "all=0 eth0=0", "all=1 eth0=1 docker0=1", "docker0 bridge", ""},
+		{"a VPN came", "all=0 eth0=0", "all=1 eth0=1 tun0=1", "", "all=0 redirects=x"},
+		{"an interface went", "all=0 eth0=0 usb0=1", "all=1 eth0=1", "", "all=0 redirects=x"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			sysctls = t.TempDir()
-			set := func(settings string) {
-				os.RemoveAll(filepath.Join(sysctls, "conf"))
-				for setting := range strings.FieldsSeq(settings) {
-					name, value, _ := strings.Cut(setting, "=")
-					dir := filepath.Join(sysctls, "conf", name)
-					if err := os.MkdirAll(dir, 0o755); err != nil {
-						t.Fatal(err)
-					}
-					// The line end tells it from what restore writes.
-					if err := os.WriteFile(filepath.Join(dir, "forwarding"), []byte(value+"\n"), 0o644); err != nil {
-						t.Fatal(err)
-					}
+			sysctls, devices = filepath.Join(t.TempDir(), "conf"), t.TempDir()
+			pids = filepath.Join(devices, "nm-dnsmasq-%s.pid")
+			switch name, what, _ := strings.Cut(tt.busy, " "); what {
+			case "bridge":
+				if err := os.MkdirAll(filepath.Join(devices, name, "bridge"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			case "shared":
+				if err := os.WriteFile(fmt.Sprintf(pids, name), nil, 0o644); err != nil {
+					t.Fatal(err)
 				}
 			}
-			set(tt.before)
+			write := func(name, setting, value string) {
+				if err := os.MkdirAll(filepath.Join(sysctls, name), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				// The line end tells it from what restore writes.
+				if err := os.WriteFile(filepath.Join(sysctls, name, setting), []byte(value+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			state := func(settings, redirects string) {
+				os.RemoveAll(sysctls)
+				for setting := range strings.FieldsSeq(settings) {
+					name, value, _ := strings.Cut(setting, "=")
+					write(name, "forwarding", value)
+				}
+				write("all", "accept_redirects", redirects)
+			}
+			state(tt.before, "x")
 			f, err := readForwarding()
 			if err != nil {
 				t.Fatal(err)
 			}
-			set(tt.now)
-			if err := f.restore(); err != nil {
+			state(tt.now, "y")
+			if err := f.restore("eth0"); err != nil {
 				t.Fatal(err)
 			}
 			var wrote []string
-			files, _ := filepath.Glob(sysctls + "/conf/*/forwarding")
+			files, _ := filepath.Glob(sysctls + "/*/*")
 			for _, file := range files {
-				if b, _ := os.ReadFile(file); !strings.HasSuffix(string(b), "\n") {
-					wrote = append(wrote, filepath.Base(filepath.Dir(file))+"="+string(b))
+				b, _ := os.ReadFile(file)
+				if strings.HasSuffix(string(b), "\n") {
+					continue
 				}
+				name := filepath.Base(filepath.Dir(file))
+				if filepath.Base(file) == "accept_redirects" {
+					name = "redirects"
+				}
+				wrote = append(wrote, name+"="+string(b))
 			}
+			slices.Sort(wrote)
 			if got := strings.Join(wrote, " "); got != tt.want {
 				t.Errorf("wrote %q, want %q", got, tt.want)
 			}

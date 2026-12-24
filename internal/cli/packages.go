@@ -19,16 +19,24 @@ type tool struct {
 }
 
 var (
-	nmcli    = tool{program("nmcli"), "networkmanager", "network-manager"}
-	ip       = tool{program("ip"), "iproute2", "iproute2"}
-	sudo     = tool{program("sudo"), "sudo", "sudo"}
-	dnsmasq  = tool{program("dnsmasq"), "dnsmasq", "dnsmasq-base"}
-	firewall = tool{program("nft", "iptables"), "nftables", "nftables"} // NetworkManager's NAT
-	bsdtar   = tool{program("bsdtar"), "libarchive", "libarchive-tools"}
-	gpgv     = tool{program("gpgv"), "gnupg", "gpgv"}
-	keyring  = tool{func() bool { _, err := netboot.Keyring(); return err == nil }, "archlinux-keyring", "archlinux-keyring"}
-	ipxe     = tool{func() bool { _, err := rootside.FindIPXE(); return err == nil }, "ipxe", "ipxe"}
+	nmcli   = tool{program("nmcli"), "networkmanager", "network-manager"}
+	ip      = tool{program("ip"), "iproute2", "iproute2"}
+	sudo    = tool{program("sudo"), "sudo", "sudo"}
+	dnsmasq = tool{program("dnsmasq"), "dnsmasq", "dnsmasq-base"}
+	bsdtar  = tool{program("bsdtar"), "libarchive", "libarchive-tools"}
+	gpgv    = tool{program("gpgv"), "gnupg", "gpgv"}
+	keyring = tool{func() bool { _, err := netboot.Keyring(); return err == nil }, "archlinux-keyring", "archlinux-keyring"}
+	ipxe    = tool{func() bool { _, err := rootside.FindIPXE(); return err == nil }, "ipxe", "ipxe"}
 )
+
+// firewall is what NetworkManager does the NAT with. On Ubuntu it is set to use
+// iptables; elsewhere it takes what there is.
+func firewall() tool {
+	if like("ubuntu") {
+		return tool{program("iptables"), "", "iptables"}
+	}
+	return tool{program("nft", "iptables"), "nftables", "nftables"}
+}
 
 // program looks for one of the programs, also where only root's PATH leads on
 // Debian.
@@ -52,7 +60,7 @@ var (
 
 // needs checks that what a command uses is installed.
 func needs(tools ...tool) error {
-	debian := debianLike()
+	debian := like("debian")
 	var missing []string
 	for _, t := range tools {
 		if t.there() {
@@ -71,15 +79,20 @@ func needs(tools ...tool) error {
 	if debian {
 		install = "sudo apt install"
 	}
-	return errors.New("missing packages; install them with: " + install + " " + strings.Join(missing, " "))
+	if !sudo.there() {
+		install = "as root with: " + strings.TrimPrefix(install, "sudo ")
+	} else {
+		install = "with: " + install
+	}
+	return errors.New("missing packages; install them " + install + " " + strings.Join(missing, " "))
 }
 
-// debianLike reports whether this is Debian or a system made from it.
-func debianLike() bool {
+// like reports whether this is a distribution, or one made from it.
+func like(distribution string) bool {
 	b, _ := os.ReadFile(osRelease)
 	for line := range strings.Lines(string(b)) {
 		key, value, _ := strings.Cut(strings.TrimSpace(line), "=")
-		if (key == "ID" || key == "ID_LIKE") && slices.Contains(strings.Fields(strings.Trim(value, `"'`)), "debian") {
+		if (key == "ID" || key == "ID_LIKE") && slices.Contains(strings.Fields(strings.Trim(value, `"'`)), distribution) {
 			return true
 		}
 	}

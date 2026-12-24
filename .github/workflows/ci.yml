@@ -35,7 +35,7 @@ jobs:
       - run: >-
           apt-get update && apt-get install -y --no-install-recommends
           ca-certificates git make gnupg network-manager iproute2 sudo dnsmasq-base
-          nftables ipxe libarchive-tools gpgv archlinux-keyring
+          nftables iptables ipxe libarchive-tools gpgv archlinux-keyring
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:

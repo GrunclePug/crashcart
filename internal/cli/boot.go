@@ -21,7 +21,7 @@ import (
 
 // boot is 'crashcart boot'.
 func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
-	if err := needs(sudo, nmcli, ip, dnsmasq, firewall, bsdtar, gpgv, keyring, ipxe); err != nil {
+	if err := needs(sudo, nmcli, ip, dnsmasq, firewall(), bsdtar, gpgv, keyring, ipxe); err != nil {
 		return err
 	}
 	if len(args) > 0 { // before asking for a password
@@ -50,7 +50,7 @@ func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
 	base := netip.MustParseAddrPort(listener.Addr().String())
 
 	// Before the download, so that nobody has to come back for the password.
-	sayRoot(u, p, ", and to make NetworkManager answer network boot requests while this runs")
+	sayRoot(u, p, ", to make NetworkManager answer network boot requests while this runs, and to put IP forwarding back at the end")
 	sock, root, err := rootside.StartBoot(ctx, p.Name, base)
 	if err != nil {
 		return err

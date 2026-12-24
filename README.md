@@ -14,7 +14,7 @@ Plug a cable from your laptop into a machine that needs help, and crashcart give
 * **Boot**: network-boots the Arch ISO on a machine without a USB stick and opens the [`arcus`](https://github.com/grunclepug/arcus) installer on its screen.
 * **Never serves a real network**: checks every cable before it gives out addresses, keeps watching while it does, and has no option to skip that.
 * **Leaves nothing behind**: uses one NetworkManager profile that only exists in memory, and puts the port back when it ends.
-* **Small root part**: runs as you, and uses `sudo` only to open a raw socket on the wired port to write one fixed file for `boot`, and to put IP forwarding back after sharing.
+* **Small root part**: runs as you, and uses `sudo` only to open a raw socket on the wired port, to write one fixed file for `boot`, and to put IP forwarding back after sharing.
 * **Single static binary**: pure Go, with no libraries besides Go's own and [`rig`](https://github.com/grunclepug/rig).
 
 ## Installation
@@ -29,7 +29,7 @@ Plug a cable from your laptop into a machine that needs help, and crashcart give
 | | Arch | Debian and Ubuntu |
 |---|------|-------------------|
 | Every command | `networkmanager iproute2 sudo` | `network-manager iproute2 sudo` |
-| Also `share` and `boot` | `dnsmasq nftables` | `dnsmasq-base nftables` |
+| Also `share` and `boot` | `dnsmasq nftables` | `dnsmasq-base`, and `nftables` on Debian or `iptables` on Ubuntu |
 | Also `boot` | `ipxe libarchive gnupg archlinux-keyring` | `ipxe libarchive-tools gpgv archlinux-keyring` |
 
 Desktops come with most of these, and crashcart names any that is missing when it needs it. Nothing has to be enabled: NetworkManager starts dnsmasq itself. On Debian and Ubuntu, `dnsmasq-base` is all it takes; the `dnsmasq` package adds a DNS server that runs all the time.
@@ -61,7 +61,10 @@ The binary must belong to root, in a directory only root can change, because it 
 
 ### Ports NetworkManager doesn't manage
 
-If crashcart says that NetworkManager doesn't manage the port, something else does: systemd-networkd on Ubuntu Server, or `/etc/network/interfaces` on a Debian installed without a desktop. `nmcli device set <port> managed yes` hands the port over until the next reboot. To make that last, take the port out of `/etc/network/interfaces`, or set `renderer: NetworkManager` in netplan.
+On a server install, something else often sets up the wired port, and crashcart says that NetworkManager doesn't manage it. To hand it over:
+
+* **Ubuntu Server**: set `renderer: NetworkManager` for the port in `/etc/netplan/`, then run `sudo netplan apply`.
+* **Debian without a desktop**: remove the port's lines from `/etc/network/interfaces`, then run `sudo systemctl restart NetworkManager`.
 
 ## Usage
 
@@ -108,7 +111,7 @@ The machine on the cable can reach what the laptop can: the internet, your Wi-Fi
 
 NetworkManager remembers the machines it gave an address in `/var/lib/NetworkManager/dnsmasq-<port>.leases`. That file is the one thing that stays.
 
-NetworkManager before 1.54, as in Debian 13 and Ubuntu 24.04, turns on IP forwarding for the whole laptop to share a connection, and leaves it on. crashcart turns it off again if it was off before.
+NetworkManager before 1.54, as in Debian 13 and Ubuntu 24.04, turns on IP forwarding for the whole laptop to share a connection, and leaves it on. crashcart turns it off again if it was off before, unless Docker, a virtual machine or a hotspot has come to need it in the meantime.
 
 A firewall on the laptop can keep the machine from getting an address, from booting or from reaching the internet. `share` and `boot` notice Docker's and `ufw`, and show the commands that let the machine through.
 

@@ -291,7 +291,7 @@ func (m *machine) shows(t *testing.T, limit time.Duration, text string) {
 // state is everything crashcart must put back.
 func (m *machine) state(t *testing.T) string {
 	t.Helper()
-	return m.sh(t, `sysctl net.ipv4.ip_forward; sysctl -a 2>/dev/null | grep -E '\.(forwarding|disable_ipv6|accept_ra|rp_filter|addr_gen_mode|use_tempaddr) = ' | grep -v veth
+	return m.sh(t, `sysctl net.ipv4.ip_forward; sysctl -a 2>/dev/null | grep -E '\.(forwarding|accept_redirects|disable_ipv6|accept_ra|rp_filter|addr_gen_mode|use_tempaddr) = ' | grep -v veth
 nft -s list ruleset; cat /etc/netplan/* 2>/dev/null; nmcli -t -f NAME,UUID,FILENAME connection show | sort
 nmcli -t -f NAME,DEVICE,STATE connection show --active | grep ':activated$' | sort
 ip -4 route | sort; ip -4 -br address
@@ -360,8 +360,14 @@ func TestShare(t *testing.T) {
 		_, err := target.try("curl -sSf -m 5 -o /dev/null https://archlinux.org")
 		return err
 	})
+	// Another connection NetworkManager shares keeps what it needs.
+	m.sh(t, "nmcli connection add type dummy con-name other ifname other0 ipv4.method shared ipv4.addresses 10.99.9.1/24 ipv6.method disabled && nmcli connection up other")
 	m.keys("C-c")
 	m.shows(t, 15*time.Second, "exit status 0")
+	if on := m.sh(t, "cat /proc/sys/net/ipv4/conf/other0/forwarding"); on != "1\n" {
+		t.Errorf("another shared connection lost forwarding:\n%s", m.screen())
+	}
+	m.sh(t, "nmcli connection delete other; sysctl -q net.ipv4.ip_forward=0 net.ipv4.conf.all.accept_redirects=1")
 	same(t, m, before)
 
 	// Ctrl-Z must not freeze it, and Ctrl-\ must not end it without a cleanup.
@@ -449,20 +455,27 @@ func TestRealNetwork(t *testing.T) {
 	same(t, m, before)
 	m.crash(t, "share --iface "+m.iface(t, wanMAC))
 	m.shows(t, 30*time.Second, "is what connects this laptop to the internet")
-	// A port that isn't NetworkManager's, as on a server.
-	if os.Getenv("LAPTOP") == "debian-13" {
-		m.sh(t, "printf 'iface "+lan+" inet dhcp\\n' >>/etc/network/interfaces")
-	} else {
-		m.sh(t, "printf '[keyfile]\\nunmanaged-devices=interface-name:"+lan+"\\n' >/etc/NetworkManager/conf.d/99-test.conf")
+	// A port that isn't NetworkManager's, as on a server, and what the README
+	// says to do about it.
+	var take, hand string
+	switch os.Getenv("LAPTOP") {
+	case "ubuntu-24.04", "ubuntu-26.04":
+		take = `printf 'network:\n  ethernets:\n    ` + lan + `:\n      renderer: networkd\n      dhcp4: true\n' >/etc/netplan/60-server.yaml
+chmod 600 /etc/netplan/*; netplan apply`
+		hand = "sed -i 's/renderer: networkd/renderer: NetworkManager/' /etc/netplan/60-server.yaml; netplan apply"
+	case "debian-13":
+		take = "printf 'iface " + lan + " inet dhcp\\n' >>/etc/network/interfaces; systemctl restart NetworkManager"
+		hand = "sed -i '/" + lan + "/d' /etc/network/interfaces; systemctl restart NetworkManager"
+	default:
+		take = "printf '[keyfile]\\nunmanaged-devices=interface-name:" + lan + "\\n' >/etc/NetworkManager/conf.d/99-test.conf; systemctl restart NetworkManager"
+		hand = "rm /etc/NetworkManager/conf.d/99-test.conf; systemctl restart NetworkManager"
 	}
-	m.sh(t, "systemctl restart NetworkManager; nm-online -q -t 20")
+	const online = "; nm-online -q -t 20; nmcli device status"
+	t.Logf("not NetworkManager's:\n%s", m.sh(t, take+online))
 	m.crash(t, "share --iface "+lan)
 	m.shows(t, 30*time.Second, "exit status 1")
-	hint := regexp.MustCompile(`'(nmcli device set .*)'`).FindStringSubmatch(strings.ReplaceAll(m.screen(), "\n", " "))
-	if hint == nil {
-		t.Fatalf("no hint about a port that NetworkManager doesn't manage:\n%s", m.screen())
-	}
-	m.sh(t, hint[1])
+	m.shows(t, time.Second, "NetworkManager doesn't manage "+lan)
+	t.Logf("NetworkManager's again:\n%s", m.sh(t, hand+online))
 	m.crash(t, "share --iface "+lan)
 	m.shows(t, 30*time.Second, "exit status 1")
 	m.shows(t, time.Second, "refusing to serve: a DHCP server already answers")

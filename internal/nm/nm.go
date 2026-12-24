@@ -62,7 +62,7 @@ func Active(ctx context.Context, iface string) (string, error) {
 		return "", fmt.Errorf("nmcli: unexpected answer about %s: %q", iface, out)
 	}
 	if strings.HasPrefix(lines[0], "10 ") {
-		return "", fmt.Errorf("NetworkManager doesn't manage %s: 'nmcli device set %s managed yes' changes that until the next reboot", iface, iface)
+		return "", fmt.Errorf("NetworkManager doesn't manage %s: something else sets it up, such as netplan or /etc/network/interfaces", iface)
 	}
 	if lines[1] == Profile {
 		return "", nil

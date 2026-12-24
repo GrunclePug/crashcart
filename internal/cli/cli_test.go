@@ -52,11 +52,15 @@ func TestNeeds(t *testing.T) {
 	e := teststub.New(t)
 	e.WriteExit("nmcli", 0, "", "")
 	e.IsolatePATH()
+	if err := needs(nmcli, sudo); err == nil || !strings.HasSuffix(err.Error(), "as root with: pacman -S --needed sudo") {
+		t.Errorf("without sudo: got %v", err)
+	}
+	e.WriteExit("sudo", 0, "", "")
 	for release, want := range map[string]string{
-		"ID=arch\n": "sudo pacman -S --needed dnsmasq libarchive",
-		"PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nID=debian\n": "sudo apt install dnsmasq-base libarchive-tools",
-		"ID=ubuntu\nID_LIKE=debian\n":                               "sudo apt install dnsmasq-base libarchive-tools",
-		"ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n":                 "sudo apt install dnsmasq-base libarchive-tools",
+		"ID=arch\n": "sudo pacman -S --needed dnsmasq nftables libarchive",
+		"PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nID=debian\n": "sudo apt install dnsmasq-base nftables libarchive-tools",
+		"ID=ubuntu\nID_LIKE=debian\n":                               "sudo apt install dnsmasq-base iptables libarchive-tools",
+		"ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n":                 "sudo apt install dnsmasq-base iptables libarchive-tools",
 	} {
 		if err := os.WriteFile(osRelease, []byte(release), 0o644); err != nil {
 			t.Fatal(err)
@@ -64,7 +68,7 @@ func TestNeeds(t *testing.T) {
 		if err := needs(nmcli); err != nil {
 			t.Error(err)
 		}
-		if err := needs(nmcli, dnsmasq, bsdtar); err == nil || !strings.HasSuffix(err.Error(), want) {
+		if err := needs(nmcli, dnsmasq, firewall(), bsdtar); err == nil || !strings.HasSuffix(err.Error(), want) {
 			t.Errorf("%q: got %v", release, err)
 		}
 	}
@@ -121,11 +125,11 @@ func TestFirewall(t *testing.T) {
 	ufwConf = filepath.Join(t.TempDir(), "ufw.conf")
 	say := func() string {
 		var b bytes.Buffer
-		sayFirewall(&ui{out: &b}, port.Port{Name: "eth0"}, true)
+		sayFirewall(&ui{out: &b}, port.Port{Name: "eth0"}, netip.MustParsePrefix("10.42.0.0/24"), true)
 		return b.String()
 	}
-	const input = "\n  sudo iptables -I INPUT -i eth0 -j ACCEPT\n"
-	if err := os.WriteFile(ufwConf, []byte("# comment\nENABLED=no\n"), 0o644); err != nil {
+	const input = "\n  sudo iptables -I INPUT -i eth0 -s 10.42.0.0/24 -j ACCEPT\n"
+	if err := os.WriteFile(ufwConf, []byte("# ENABLED=yes\nENABLED=no\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if got := say(); strings.Contains(got, "ufw") {

@@ -116,9 +116,11 @@ func Run(args []string) error {
 		return err
 	}
 	defer channel.Close()
-	before, err := readForwarding()
-	if err != nil {
-		return err
+	var before forwarding
+	if cmd.Op != opSocket {
+		if before, err = readForwarding(); err != nil {
+			return err
+		}
 	}
 	sock, err := packet.Open(p.Index)
 	if err != nil {
@@ -132,7 +134,7 @@ func Run(args []string) error {
 	if cmd.Op == opSocket {
 		return nil
 	}
-	return errors.Join(hold(channel, content), before.restore())
+	return errors.Join(hold(channel, content), before.restore(req.iface))
 }
 
 type request struct {
