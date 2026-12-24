@@ -263,7 +263,11 @@ func TestHandover(t *testing.T) {
 }
 
 func TestRootOwned(t *testing.T) {
-	if err := rootOwned("/usr/bin/env"); err != nil {
+	env, err := filepath.EvalSymlinks("/usr/bin/env") // a link on Ubuntu 26.04
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rootOwned(env); err != nil {
 		t.Error(err)
 	}
 	mine := t.TempDir() + "/crashcart"
