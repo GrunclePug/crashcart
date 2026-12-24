@@ -155,7 +155,7 @@ func cleanUp(ctx context.Context, u *ui, file string) (bool, error) {
 	if dir, err := shellDir(); err == nil {
 		old, err := shell.Remove(dir)
 		if err != nil {
-			return found, err
+			u.say("%v", err) // the rest matters more
 		}
 		found = found || old
 	}

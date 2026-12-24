@@ -109,7 +109,8 @@ func (r *Recorder) Frame(b []byte, sent bool) {
 }
 
 // headers returns the length of a frame's headers, or of the whole frame if
-// crashcart learns from the contents: ARP, an announcement, ICMPv6, DHCP or TFTP.
+// crashcart learns from the contents: ARP, an announcement, DHCP, TFTP, or how IPv6
+// machines and routers find each other.
 func headers(b []byte) (n int, whole bool) {
 	f, ok := frame.Parse(b)
 	if !ok {
@@ -128,7 +129,7 @@ func headers(b []byte) (n int, whole bool) {
 		return n, false
 	}
 	udp, _ := frame.ParseUDP(ip)
-	if ip.Protocol == frame.ProtoICMPv6 || isBoot(udp.SrcPort) || isBoot(udp.DstPort) {
+	if isDiscovery(ip) || isBoot(udp.SrcPort) || isBoot(udp.DstPort) {
 		return len(b), true
 	}
 	if f.Type == frame.TypeIPv6 {
@@ -137,6 +138,11 @@ func headers(b []byte) (n int, whole bool) {
 		n += int(f.Payload[0]&0x0f) * 4
 	}
 	return n + min(8, len(ip.Payload)), false // with the ports; a later fragment has none
+}
+
+// isDiscovery is false for other ICMPv6, which may quote somebody's packet.
+func isDiscovery(ip frame.IP) bool {
+	return ip.Protocol == frame.ProtoICMPv6 && len(ip.Payload) > 0 && ip.Payload[0] >= 130 && ip.Payload[0] <= 143
 }
 
 func isBoot(port uint16) bool { return port >= 67 && port <= 69 }
