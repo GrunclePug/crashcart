@@ -644,7 +644,8 @@ func testBoot(t *testing.T, uefi bool) {
 	port := m.iface(t, portMAC)
 	before := m.state(t)
 	m.crash(t, "boot --iface "+port+" /mnt/iso/"+filepath.Base(arch(t).iso))
-	m.shows(t, 90*time.Second, "now gives out addresses")
+	m.shows(t, 5*time.Minute, "has a link") // once the ISO is checked and unpacked
+	m.shows(t, 30*time.Second, "now gives out addresses")
 	if out, err := m.try("ls -A /etc/NetworkManager/dnsmasq-shared.d | grep ."); err == nil {
 		t.Errorf("the drop-in is still there: %s", out)
 	}
