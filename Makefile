@@ -31,18 +31,19 @@ itest:
 	unshare --user --map-root-user --net --mount bin/itest -test.v $(ITESTFLAGS)
 
 # The whole tool between two virtual machines. Needs qemu-base and edk2-ovmf;
-# the Arch ISO is cached in ~/.cache/crashcart. SCENARIOS picks them.
+# the Arch ISO is cached in ~/.cache/crashcart/vm. SCENARIOS picks tests, as in
+# SCENARIOS=Share.
 vm-test: build
-	test/vm/run.sh $(SCENARIOS)
+	$(GO) test -tags vmtest -v -count=1 -timeout 30m -parallel 3 $(if $(SCENARIOS),-run "$(SCENARIOS)") ./test/vm
 
 fmt:
 	$(GO) fmt ./...
 
 lint:
 	$(GO) vet ./...
-	$(GO) vet -tags itest ./internal/itest
+	$(GO) vet -tags itest,vmtest ./...
 	$(GO) tool staticcheck ./...
-	$(GO) tool staticcheck -tags itest ./internal/itest
+	$(GO) tool staticcheck -tags itest,vmtest ./...
 
 vuln:
 	$(GO) tool govulncheck ./...

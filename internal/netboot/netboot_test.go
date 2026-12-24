@@ -1,0 +1,321 @@
+package netboot
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/grunclepug/rig/selfupdate"
+)
+
+func write(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fetcher(t *testing.T, mirror string) (*Fetcher, *[]string) {
+	said := &[]string{}
+	return &Fetcher{
+		Dir: t.TempDir(), Mirror: mirror, Client: http.DefaultClient, Progress: func(string, int64, int64) {},
+		Say: func(format string, args ...any) { *said = append(*said, fmt.Sprintf(format, args...)) },
+	}, said
+}
+
+// makeISO packs a stand-in for the Arch ISO. bsdtar reads any archive.
+func makeISO(t *testing.T, path string, files ...string) {
+	t.Helper()
+	src := t.TempDir()
+	for _, f := range files {
+		write(t, filepath.Join(src, f), "content of "+f)
+	}
+	if out, err := exec.Command("bsdtar", "-c", "-f", path, "-C", src, ".").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	// Archives name their files without the leading "./" that this gives them.
+	args := append([]string{"-c", "-f", path, "-C", src}, files...)
+	if out, err := exec.Command("bsdtar", args...).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+}
+
+func TestGivenISO(t *testing.T) {
+	f, said := fetcher(t, "")
+	iso := filepath.Join(t.TempDir(), "my.iso")
+	makeISO(t, iso, kernelFile, initramfsFile, rootFile)
+	dir, remove, err := f.GivenISO(context.Background(), iso)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, rootFile)); err != nil || string(b) != "content of "+rootFile {
+		t.Errorf("got %q, %v", b, err)
+	}
+	if exists(filepath.Join(dir, rootSigFile)) {
+		t.Error("a signature out of nowhere")
+	}
+	if len(*said) != 1 || !strings.Contains((*said)[0], "signature isn't checked") {
+		t.Errorf("said %q", *said)
+	}
+	remove()
+	if exists(dir) {
+		t.Error("still there after remove")
+	}
+
+	makeISO(t, iso, kernelFile)
+	if _, _, err := f.GivenISO(context.Background(), iso); err == nil || !strings.Contains(err.Error(), "is that an Arch ISO?") {
+		t.Errorf("another image: %v", err)
+	}
+	makeISO(t, iso, kernelFile, initramfsFile, rootFile)
+	write(t, iso+".sig", "not a signature")
+	if _, _, err := f.GivenISO(context.Background(), iso); err == nil || !strings.Contains(err.Error(), "signature is not good") {
+		t.Errorf("bad signature: %v", err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(f.Dir, "given-*")); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
+	}
+}
+
+func TestISOOffline(t *testing.T) {
+	gone := httptest.NewServer(nil)
+	gone.Close()
+	f, said := fetcher(t, gone.URL+"/")
+	if _, err := f.ISO(context.Background()); err == nil {
+		t.Error("an ISO out of nowhere")
+	}
+	for _, name := range []string{"archlinux-2026.11.01-x86_64", "archlinux-2026.12.01-x86_64", ".new-1"} {
+		write(t, filepath.Join(f.Dir, "iso", name, kernelFile), "")
+	}
+	dir, err := f.ISO(context.Background())
+	if err != nil || filepath.Base(dir) != "archlinux-2026.12.01-x86_64" || len(*said) != 1 {
+		t.Errorf("got %s, %v, said %q", dir, err, *said)
+	}
+}
+
+func TestISORefusesBadSignature(t *testing.T) {
+	const name = "archlinux-2026.12.01-x86_64.iso"
+	iso := filepath.Join(t.TempDir(), name)
+	makeISO(t, iso, kernelFile, initramfsFile, rootFile)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sha256sums.txt":
+			fmt.Fprintf(w, "%064d  %s\n", 0, name)
+		case "/" + name:
+			http.ServeFile(w, r, iso)
+		case "/" + name + ".sig":
+			io.WriteString(w, "not a signature")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer s.Close()
+	f, _ := fetcher(t, s.URL+"/")
+	if _, err := f.ISO(context.Background()); err == nil || !strings.Contains(err.Error(), "signature is not good") {
+		t.Errorf("got %v", err)
+	}
+	if left, _ := os.ReadDir(filepath.Join(f.Dir, "iso")); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
+	}
+}
+
+// TestVerify makes a key, signs with it, and revokes it.
+func TestVerify(t *testing.T) {
+	if _, err := exec.LookPath("gpg"); err != nil {
+		t.Skip("no gpg")
+	}
+	// The agent's socket needs a short path.
+	home, err := os.MkdirTemp("", "gpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(home)
+	gpg := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("gpg", append([]string{"--homedir", home, "--batch", "--pinentry-mode", "loopback", "--passphrase", ""}, args...)...)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("gpg %v: %v", args, err)
+		}
+		return string(out)
+	}
+	defer exec.Command("gpgconf", "--homedir", home, "--kill", "all").Run()
+	gpg("--quick-generate-key", "Tester <tester@example.org>", "ed25519", "sign")
+	dir := t.TempDir()
+	file, ring, revoked := filepath.Join(dir, "file"), filepath.Join(dir, "ring"), filepath.Join(dir, "revoked")
+	write(t, file, "data")
+	write(t, ring, gpg("--armor", "--export"))
+	write(t, revoked, "")
+	gpg("--output", file+".sig", "--detach-sign", file)
+
+	signer, err := verifyWith(context.Background(), file, file+".sig", ring, revoked)
+	if err != nil || signer != "Tester <tester@example.org>" {
+		t.Errorf("got %q, %v", signer, err)
+	}
+	if _, err := verify(context.Background(), file, file+".sig"); err == nil {
+		t.Error("a key that isn't Arch's was accepted")
+	}
+	for line := range strings.Lines(gpg("--with-colons", "--list-keys")) {
+		if f := strings.Split(line, ":"); f[0] == "fpr" {
+			write(t, revoked, f[9]+"\n")
+		}
+	}
+	if _, err := verifyWith(context.Background(), file, file+".sig", ring, revoked); err == nil || !strings.Contains(err.Error(), "revoked") {
+		t.Errorf("revoked key: %v", err)
+	}
+	write(t, revoked, "")
+	write(t, file, "other data")
+	if _, err := verifyWith(context.Background(), file, file+".sig", ring, revoked); err == nil {
+		t.Error("changed data was accepted")
+	}
+}
+
+func TestArcus(t *testing.T) {
+	assets := map[string]string{"arcus": "the manager", "arcus-install": "the installer"}
+	sums, tag, up := "", "v0.9.0", true
+	for name, content := range assets {
+		sums += fmt.Sprintf("%x  %s\n", sha256.Sum256([]byte(content)), name)
+	}
+	var s *httptest.Server
+	s = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := filepath.Base(r.URL.Path)
+		switch {
+		case !up:
+			http.Error(w, "down", http.StatusServiceUnavailable)
+		case name == "latest":
+			fmt.Fprintf(w, `{"tag_name":%q,"assets":[`, tag)
+			for _, a := range []string{"arcus", "arcus-install", "sha256sums.txt"} {
+				fmt.Fprintf(w, `{"name":%q,"browser_download_url":%q},`, a, s.URL+"/"+a)
+			}
+			io.WriteString(w, `{"name":"x","browser_download_url":"`+s.URL+`/x"}]}`)
+		case name == "sha256sums.txt":
+			io.WriteString(w, sums)
+		default:
+			io.WriteString(w, assets[name])
+		}
+	}))
+	defer s.Close()
+	f, said := fetcher(t, "")
+	get := func() (string, error) {
+		return f.arcus(context.Background(), selfupdate.Config{
+			ReleaseURL: s.URL + "/latest", ChecksumsName: "sha256sums.txt", AllowHTTP: true, HTTPClient: s.Client()})
+	}
+
+	dir, err := get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "arcus-install")); string(b) != "the installer" || filepath.Base(dir) != "0.9.0" {
+		t.Errorf("got %s with %q", dir, b)
+	}
+	tag = "v0.10.0"
+	if dir, err = get(); err != nil || filepath.Base(dir) != "0.10.0" || exists(filepath.Join(f.Dir, "arcus", "0.9.0")) {
+		t.Errorf("update: %s, %v", dir, err)
+	}
+	up = false
+	if dir, err = get(); err != nil || filepath.Base(dir) != "0.10.0" || !strings.Contains((*said)[len(*said)-1], "using the cached 0.10.0") {
+		t.Errorf("offline: %s, %v, said %q", dir, err, *said)
+	}
+	up, tag, assets["arcus"] = true, "v0.11.0", "something else"
+	if _, err = get(); err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Errorf("wrong checksum: %v", err)
+	}
+}
+
+func TestHandler(t *testing.T) {
+	iso, arcus := t.TempDir(), t.TempDir()
+	for _, f := range []string{kernelFile, initramfsFile, rootFile, rootSigFile} {
+		write(t, filepath.Join(iso, f), "content of "+f)
+	}
+	write(t, filepath.Join(iso, "arch/secret"), "no")
+	for _, f := range arcusFiles {
+		write(t, filepath.Join(arcus, f), "content of "+f)
+	}
+	var stages []string
+	base := netip.MustParseAddrPort("10.42.0.1:40000")
+	h, err := Handler(iso, arcus, base, func(s Stage) {
+		if s.What != "" {
+			stages = append(stages, s.What)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(method, path, ranges string) (int, string) {
+		r := httptest.NewRequest(method, path, nil)
+		if ranges != "" {
+			r.Header.Set("Range", ranges)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code, w.Body.String()
+	}
+	for _, f := range append([]string{kernelFile, initramfsFile, rootFile, rootSigFile}, arcusFiles...) {
+		if code, body := get("GET", "/"+f, ""); code != 200 || body != "content of "+f {
+			t.Errorf("%s: %d %q", f, code, body)
+		}
+	}
+	if code, body := get("GET", "/"+rootFile, "bytes=0-0"); code != 206 || body != "c" {
+		t.Errorf("one byte: %d %q", code, body)
+	}
+	for _, path := range []string{"/", "/arch/secret", "/arch/", "/arch/boot/x86_64/", "/etc/passwd"} {
+		if code, _ := get("GET", path, ""); code != 404 {
+			t.Errorf("%s: %d", path, code)
+		}
+	}
+	if code, _ := get("POST", "/boot.ipxe", ""); code != 405 {
+		t.Errorf("POST: %d", code)
+	}
+	code, script := get("GET", "/boot.ipxe", "")
+	if code != 200 || !strings.HasPrefix(script, "#!ipxe\n") || !strings.Contains(script, " cms_verify=y ") ||
+		!strings.Contains(script, "kernel http://10.42.0.1:40000/"+kernelFile+" ") || strings.Contains(script, "BASE") {
+		t.Errorf("iPXE script: %d\n%s", code, script)
+	}
+	code, script = get("GET", "/start.sh", "")
+	if code != 200 || !strings.Contains(script, `"http://10.42.0.1:40000/$f"`) || !strings.Contains(script, "\n./arcus-install\n") {
+		t.Errorf("start script: %d\n%s", code, script)
+	}
+	if strings.Contains(script, "-yes") || strings.Contains(script, " run") {
+		t.Errorf("the start script installs by itself:\n%s", script)
+	}
+	want := "loading the kernel|loading the initramfs|Linux is up; loading the ISO's root filesystem|" +
+		"downloading arcus-install; it starts on the target's screen|iPXE is loaded|the Arch ISO is up"
+	if got := strings.Join(stages, "|"); got != want {
+		t.Errorf("stages:\n%s", got)
+	}
+
+	os.Remove(filepath.Join(iso, rootSigFile))
+	if h, err = Handler(iso, arcus, base, func(Stage) {}); err != nil {
+		t.Fatal(err)
+	}
+	if _, script := get("GET", "/boot.ipxe", ""); strings.Contains(script, "cms_verify") {
+		t.Error("asks for a signature the ISO doesn't have")
+	}
+	os.Remove(filepath.Join(arcus, "arcus"))
+	if _, err := Handler(iso, arcus, base, func(Stage) {}); err == nil {
+		t.Error("a missing file went unnoticed")
+	}
+}
+
+func TestListen(t *testing.T) {
+	// An address this machine doesn't have, on the one interface everybody has.
+	l, err := Listen(context.Background(), "lo", netip.MustParseAddr("192.0.2.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if a := netip.MustParseAddrPort(l.Addr().String()); a.Addr() != netip.MustParseAddr("192.0.2.1") || a.Port() < 1024 {
+		t.Errorf("listens on %v", a)
+	}
+}

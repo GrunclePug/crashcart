@@ -1,0 +1,453 @@
+//go:build vmtest
+
+// Package vm tests crashcart as a whole, between two virtual machines on one
+// virtual cable: a laptop, which is the Arch ISO with NetworkManager, and a
+// target. 'make vm-test' runs it.
+package vm
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const mirror = "https://geo.mirror.pkgbuild.com/iso/latest/"
+
+// The network cards.
+const (
+	wanMAC    = "52:54:00:00:00:01" // stands in for the laptop's Wi-Fi
+	portMAC   = "52:54:00:00:00:02" // the wired port with the cable
+	lanMAC    = "52:54:00:00:00:03" // another port, plugged into a real network
+	targetMAC = "52:54:00:00:00:10"
+)
+
+func cache(t *testing.T) string {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, "crashcart", "vm")
+}
+
+type image struct{ iso, kernel, initramfs, options string }
+
+var once sync.Once
+var theImage image
+
+// arch returns the current Arch ISO, downloaded once, with its kernel next to
+// it for QEMU's direct kernel boot.
+func arch(t *testing.T) image {
+	t.Helper()
+	once.Do(func() {
+		dir := filepath.Join(cache(t), "iso")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		isos, _ := filepath.Glob(filepath.Join(dir, "archlinux-*.iso"))
+		if len(isos) == 0 {
+			sums := download(t, mirror+"sha256sums.txt", "")
+			line := regexp.MustCompile(`([0-9a-f]{64})  (archlinux-[0-9.]+-x86_64\.iso)`).FindStringSubmatch(sums)
+			if line == nil {
+				t.Fatal("the mirror lists no ISO")
+			}
+			file := filepath.Join(dir, line[2])
+			download(t, mirror+line[2]+".sig", file+".sig")
+			if sum := download(t, mirror+line[2], file+".part"); sum != line[1] {
+				t.Fatalf("%s: wrong checksum %s", line[2], sum)
+			}
+			if err := os.Rename(file+".part", file); err != nil {
+				t.Fatal(err)
+			}
+			isos = []string{file}
+		}
+		iso := isos[len(isos)-1]
+		x := strings.TrimSuffix(iso, ".iso")
+		kernel, initramfs := "arch/boot/x86_64/vmlinuz-linux", "arch/boot/x86_64/initramfs-linux.img"
+		if err := os.MkdirAll(x, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command("bsdtar", "-xf", iso, "-C", x, "--include", "loader/entries/01*", "--include", kernel, "--include", initramfs).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		exec.Command("chmod", "-R", "u+w", x).Run() // the ISO's directories are read-only
+		entries, _ := filepath.Glob(x + "/loader/entries/01*")
+		b, err := os.ReadFile(entries[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		options := regexp.MustCompile(`(?m)^options\s+(.*)$`).FindStringSubmatch(string(b))
+		theImage = image{iso, filepath.Join(x, kernel), filepath.Join(x, initramfs), options[1]}
+	})
+	if theImage.iso == "" {
+		t.Fatal("no Arch ISO")
+	}
+	return theImage
+}
+
+// download returns the text at a URL, or saves it and returns its checksum.
+func download(t *testing.T, url, file string) string {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("%s: %s", url, resp.Status)
+	}
+	if file == "" {
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+	f, err := os.Create(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(f, h), resp.Body); err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// live returns the options that boot the ISO from a disk.
+func live(t *testing.T, memory string) []string {
+	i := arch(t)
+	return []string{"-m", memory, "-kernel", i.kernel, "-initrd", i.initramfs,
+		"-append", i.options + " copytoram=n cow_spacesize=1500M console=ttyS0 console=tty0",
+		"-drive", "file=" + i.iso + ",if=virtio,format=raw,readonly=on"}
+}
+
+// cable returns the options for the two ends of a new virtual cable.
+func cable(t *testing.T) (laptop, target []string) {
+	dir := t.TempDir()
+	end := func(own, other string) []string {
+		return []string{"-netdev", fmt.Sprintf("dgram,id=cable,local.type=unix,local.path=%s/%s,remote.type=unix,remote.path=%s/%s", dir, own, dir, other)}
+	}
+	return end("a", "b"), end("b", "a")
+}
+
+const password = "crashcart"
+
+// laptop boots the machine crashcart runs on. It gets the packages crashcart
+// needs, and a user who has to type a password for sudo.
+func laptop(t *testing.T, cableEnd []string, packages string) *machine {
+	t.Helper()
+	// A disk for the user's cache, which has to hold the ISO's files.
+	disk, err := os.CreateTemp(cache(t), "disk-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk.Close()
+	t.Cleanup(func() { os.Remove(disk.Name()) })
+	if err := os.Truncate(disk.Name(), 8<<30); err != nil {
+		t.Fatal(err)
+	}
+	args := append(live(t, "2G"), "-drive", "file="+disk.Name()+",if=virtio,format=raw,cache=unsafe", "-device", "virtio-net-pci,netdev=wan,mac="+wanMAC, "-netdev", "user,id=wan",
+		"-device", "virtio-net-pci,netdev=cable,mac="+portMAC,
+		"-device", "virtio-net-pci,netdev=lan,mac="+lanMAC, "-netdev", "user,id=lan,net=10.99.0.0/24,restrict=on",
+		"-virtfs", "local,path="+filepath.Dir(arch(t).iso)+",mount_tag=iso,security_model=none,readonly=on",
+		"-virtfs", "local,path="+binDir(t)+",mount_tag=bin,security_model=none,readonly=on")
+	m := start(t, "laptop", append(args, cableEnd...)...)
+	m.ready(t, 2*time.Minute)
+	m.sh(t, `set -e
+mkdir -p /mnt/{iso,bin}
+for tag in iso bin; do mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 $tag /mnt/$tag; done
+until systemctl is-active -q pacman-init; do sleep 0.5; done
+until curl -sf -o /dev/null https://archlinux.org; do sleep 0.5; done
+pacman -Sy --noconfirm --needed networkmanager ipxe nftables `+packages+` >/tmp/pacman.log || { tail /tmp/pacman.log; exit 1; }
+install -m 755 /mnt/bin/crashcart /usr/bin/crashcart
+systemctl disable --now systemd-networkd.socket systemd-networkd iwd >/dev/null 2>&1 || true
+systemctl start NetworkManager
+mkfs.ext4 -q /dev/vdb
+useradd -m tester; mkdir /home/tester/.cache; mount /dev/vdb /home/tester/.cache; chown tester: /home/tester/.cache; echo tester:`+password+` | chpasswd
+echo 'tester ALL=(ALL) ALL' > /etc/sudoers.d/tester
+cat > /etc/polkit-1/rules.d/50-tester.rules <<'END'
+polkit.addRule(function(action, subject) {
+	if (subject.user == "tester" && action.id.indexOf("org.freedesktop.NetworkManager.") == 0) return "yes";
+});
+END
+until curl -sf -o /dev/null https://archlinux.org; do sleep 0.5; done`)
+	return m
+}
+
+func binDir(t *testing.T) string {
+	dir, err := filepath.Abs("../../bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "crashcart")); err != nil {
+		t.Fatalf("%v; run this with 'make vm-test'", err)
+	}
+	return dir
+}
+
+func (m *machine) iface(t *testing.T, mac string) string {
+	t.Helper()
+	return strings.TrimSpace(m.sh(t, `basename "$(dirname "$(grep -l `+mac+` /sys/class/net/*/address)")"`))
+}
+
+// crash runs crashcart as the user, in a terminal, and types the password if
+// asked. The terminal's text is what screen returns.
+func (m *machine) crash(t *testing.T, args string) {
+	t.Helper()
+	m.sh(t, `runuser -u tester -- tmux kill-server 2>/dev/null; cd /home/tester
+runuser -u tester -- env XDG_CACHE_HOME=/home/tester/.cache tmux new-session -d -x 150 -y 50 'crashcart `+args+`; echo "exit status $?"; sleep 10000'`)
+	eventually(t, 10*time.Second, "crashcart "+args+" starts", func() error {
+		s := m.screen()
+		if strings.Contains(s, "password for tester") {
+			m.keys(password, "Enter")
+			return nil
+		}
+		if strings.Contains(s, "exit status") {
+			return nil
+		}
+		return fmt.Errorf("no password prompt:\n%s", s)
+	})
+}
+
+func (m *machine) screen() string {
+	out, err := m.try("runuser -u tester -- tmux capture-pane -p -S -200 | sed -e :a -e '/^\\n*$/{$d;N;ba' -e '}'")
+	if err != nil {
+		return err.Error()
+	}
+	return out
+}
+
+func (m *machine) keys(keys ...string) {
+	m.try("runuser -u tester -- tmux send-keys " + strings.Join(keys, " "))
+}
+
+// shows waits until crashcart has printed something.
+func (m *machine) shows(t *testing.T, limit time.Duration, text string) {
+	t.Helper()
+	eventually(t, limit, "crashcart prints "+text, func() error {
+		if s := m.screen(); !strings.Contains(s, text) {
+			return fmt.Errorf("it shows\n%s", s)
+		}
+		return nil
+	})
+}
+
+// state is everything crashcart must put back.
+func (m *machine) state(t *testing.T) string {
+	t.Helper()
+	return m.sh(t, `sysctl net.ipv4.ip_forward; sysctl -a 2>/dev/null | grep -E '\.(forwarding|disable_ipv6|accept_ra|rp_filter|addr_gen_mode|use_tempaddr) = ' | grep -v veth
+nft list ruleset; nmcli -t -f NAME,UUID,FILENAME,DEVICE connection show | sort
+ip -4 route; ls -A /etc/NetworkManager/dnsmasq-shared.d /etc/NetworkManager/system-connections
+pgrep -a dnsmasq; pgrep -af exec-system; true`)
+}
+
+func same(t *testing.T, m *machine, before string) {
+	t.Helper()
+	eventually(t, 15*time.Second, "the laptop is as it was", func() error {
+		if after := m.state(t); after != before {
+			return fmt.Errorf("before:\n%s\nafter:\n%s", before, after)
+		}
+		return nil
+	})
+}
+
+func TestShare(t *testing.T) {
+	t.Parallel()
+	a, b := cable(t)
+	m := laptop(t, a, "")
+	port := m.iface(t, portMAC)
+	target := start(t, "target", append(append(live(t, "2G"), "-device", "virtio-net-pci,netdev=cable,mac="+targetMAC), b...)...)
+	target.ready(t, 2*time.Minute)
+	before := m.state(t)
+
+	m.crash(t, "share --iface "+port)
+	m.shows(t, 30*time.Second, "now gives out addresses in 10.42.0.0/24")
+	m.shows(t, 60*time.Second, targetMAC)
+	m.shows(t, time.Second, "archiso")
+	t.Logf("share:\n%s", m.screen())
+	eventually(t, 30*time.Second, "the target is online", func() error {
+		_, err := target.try("curl -sSf -m 5 -o /dev/null https://archlinux.org")
+		return err
+	})
+
+	m.monitor(t, "set_link cable off")
+	cut := time.Now()
+	eventually(t, 5*time.Second, "dnsmasq ends", func() error {
+		if out, err := m.try("pgrep -a dnsmasq"); err == nil {
+			return fmt.Errorf("still there: %s", out)
+		}
+		return nil
+	})
+	t.Logf("dnsmasq was gone %v after the link", time.Since(cut).Round(10*time.Millisecond))
+	m.shows(t, 5*time.Second, "The link was lost")
+	m.monitor(t, "set_link cable on")
+	eventually(t, 30*time.Second, "sharing resumes", func() error {
+		_, err := m.try("pgrep -a dnsmasq")
+		return err
+	})
+	eventually(t, 60*time.Second, "the target is online again", func() error {
+		_, err := target.try("curl -sSf -m 5 -o /dev/null https://archlinux.org")
+		return err
+	})
+	m.keys("C-c")
+	m.shows(t, 15*time.Second, "exit status 0")
+	same(t, m, before)
+
+	m.crash(t, "share --iface "+port)
+	m.shows(t, 30*time.Second, "now gives out")
+	m.sh(t, "pkill -KILL -x crashcart")
+	m.crash(t, "stop")
+	m.shows(t, 15*time.Second, "Cleaned up.")
+	same(t, m, before)
+	m.crash(t, "stop")
+	m.shows(t, 15*time.Second, "Nothing was left behind.")
+}
+
+// TestRealNetwork plugs a port into a network with a DHCP server.
+func TestRealNetwork(t *testing.T) {
+	t.Parallel()
+	a, _ := cable(t)
+	m := laptop(t, a, "")
+	lan := m.iface(t, lanMAC)
+	before := m.state(t)
+	m.crash(t, "share --iface "+lan)
+	m.shows(t, 30*time.Second, "exit status 1")
+	m.shows(t, time.Second, "refusing to serve: a DHCP server already answers on this cable: 10.99.0.2")
+	m.crash(t, "boot --iface "+lan+" /mnt/iso/"+filepath.Base(arch(t).iso))
+	m.shows(t, 90*time.Second, "exit status 1")
+	m.shows(t, time.Second, "refusing to serve: a DHCP server already answers")
+	same(t, m, before)
+	m.crash(t, "share --iface "+m.iface(t, wanMAC))
+	m.shows(t, 30*time.Second, "is what connects this laptop to the internet")
+	m.crash(t, "where --iface "+lan)
+	m.shows(t, 80*time.Second, "exit status 0")
+	m.shows(t, time.Second, "DHCP      10.99.0.2 gives out addresses in 10.99.0.0/24")
+	t.Logf("where:\n%s", m.screen())
+}
+
+// fixed gives a target an address of its own, a web page and an SSH server,
+// and nothing that would make it send anything.
+func fixed(t *testing.T, m *machine, address string) {
+	t.Helper()
+	m.sh(t, `systemctl stop systemd-networkd.socket systemd-networkd systemd-resolved
+dev=$(basename "$(dirname "$(grep -l `+targetMAC+` /sys/class/net/*/address)")")
+sysctl -qw net.ipv6.conf.$dev.disable_ipv6=1
+ip addr flush dev $dev; ip addr add `+address+` dev $dev; ip link set $dev up
+systemctl start sshd; pgrep -f http.server || (cd /srv; setsid python3 -m http.server 80 >/dev/null 2>&1 &)`)
+}
+
+func TestFind(t *testing.T) {
+	t.Parallel()
+	a, b := cable(t)
+	m := laptop(t, a, "")
+	port := m.iface(t, portMAC)
+	target := start(t, "target", append(append(live(t, "1500M"), "-device", "virtio-net-pci,netdev=cable,mac="+targetMAC), b...)...)
+	target.ready(t, 2*time.Minute)
+	before := m.state(t)
+	online := func() {
+		t.Helper()
+		m.sh(t, "curl -sSf -m 10 -o /dev/null https://archlinux.org")
+	}
+
+	fixed(t, target, "192.168.88.1/24")
+	m.crash(t, "find --iface "+port)
+	m.shows(t, 30*time.Second, "Found "+targetMAC)
+	m.shows(t, 10*time.Second, "http://192.168.88.1/")
+	m.shows(t, time.Second, "ssh <user>@192.168.88.1")
+	m.sh(t, "curl -sSf -m 5 -o /dev/null http://192.168.88.1/")
+	t.Logf("find:\n%s", m.screen())
+	online()
+	m.keys("C-c")
+	m.shows(t, 15*time.Second, "exit status 0")
+	same(t, m, before)
+
+	// In the subnet of the laptop's other connection.
+	fixed(t, target, "10.0.2.77/24")
+	m.crash(t, "find --iface "+port)
+	target.sh(t, "ping -c 3 -W 1 10.0.2.99 >/dev/null || true") // sweeping to 10.0.2.77 would take hours
+	m.shows(t, 30*time.Second, "http://10.0.2.77/")
+	m.shows(t, time.Second, "so only 10.0.2.77 goes over the cable")
+	m.sh(t, "curl -sSf -m 5 -o /dev/null http://10.0.2.77/")
+	t.Logf("find in the same subnet:\n%s\n%s", m.screen(), m.sh(t, "ip -4 route; ip -4 -br addr"))
+	online()
+	m.keys("C-c")
+	m.shows(t, 15*time.Second, "exit status 0")
+	same(t, m, before)
+
+	// With the address of the laptop's gateway.
+	fixed(t, target, "10.0.2.2/24")
+	m.crash(t, "find --iface "+port)
+	target.sh(t, "ping -c 3 -W 1 10.0.2.99 >/dev/null || true")
+	m.shows(t, 30*time.Second, "exit status 1")
+	m.shows(t, time.Second, "is also the gateway of")
+	online()
+	same(t, m, before)
+}
+
+// firmware returns the options for a bare target that boots from the network.
+func firmware(t *testing.T, uefi bool) []string {
+	if !uefi {
+		return []string{"-boot", "n", "-device", "virtio-net-pci,netdev=cable,mac=" + targetMAC}
+	}
+	vars, err := os.ReadFile(ovmf("OVMF_VARS.4m.fd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "vars.fd")
+	if err := os.WriteFile(file, vars, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Without its option ROM, which is iPXE, the network card is booted by the
+	// firmware's own PXE client, as on a real machine.
+	return []string{"-boot", "n", "-device", "virtio-net-pci,netdev=cable,romfile=,mac=" + targetMAC, "-device", "virtio-rng-pci",
+		"-drive", "if=pflash,format=raw,readonly=on,file=" + ovmf("OVMF_CODE.4m.fd"),
+		"-drive", "if=pflash,format=raw,file=" + file}
+}
+
+func TestBootUEFI(t *testing.T) { t.Parallel(); testBoot(t, true) }
+func TestBootBIOS(t *testing.T) { t.Parallel(); testBoot(t, false) }
+
+func testBoot(t *testing.T, uefi bool) {
+	a, b := cable(t)
+	m := laptop(t, a, "")
+	port := m.iface(t, portMAC)
+	before := m.state(t)
+	m.crash(t, "boot --iface "+port+" /mnt/iso/"+filepath.Base(arch(t).iso))
+	m.shows(t, 90*time.Second, "now gives out addresses")
+	if out, err := m.try("ls -A /etc/NetworkManager/dnsmasq-shared.d | grep ."); err == nil {
+		t.Errorf("the drop-in is still there: %s", out)
+	}
+	target := start(t, "target", append(append([]string{"-m", env("TARGET_MEMORY", "4G")}, firmware(t, uefi)...), b...)...)
+	if uefi {
+		m.shows(t, 90*time.Second, "asks to boot from the network: UEFI.")
+	}
+	m.shows(t, 90*time.Second, "iPXE is loaded")
+	m.shows(t, 60*time.Second, "loading the initramfs")
+	m.shows(t, 2*time.Minute, "loading the ISO's root filesystem")
+	m.shows(t, 4*time.Minute, "the Arch ISO is up")
+	m.shows(t, time.Minute, "downloading arcus-install")
+	target.ready(t, time.Minute)
+	eventually(t, time.Minute, "the installer runs on the target's screen", func() error {
+		out, err := target.try(`ps -C arcus-install -o tty=,args= && ls /root`)
+		if err == nil && !strings.HasPrefix(out, "tty1 ") {
+			err = fmt.Errorf("got %q", out)
+		}
+		return err
+	})
+	time.Sleep(2 * time.Second) // for the screenshot
+	target.screenshot(t, "installer")
+	t.Logf("boot:\n%s\n%s", m.screen(), target.sh(t, "free -m; df -h | grep -E 'archiso|airootfs'; cat /proc/cmdline"))
+	target.sh(t, "curl -sSf -m 10 -o /dev/null https://archlinux.org")
+	m.keys("C-c")
+	m.shows(t, 15*time.Second, "exit status 0")
+	same(t, m, before)
+}

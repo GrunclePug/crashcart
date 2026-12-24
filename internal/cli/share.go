@@ -1,0 +1,209 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/grunclepug/crashcart/internal/frame"
+	"github.com/grunclepug/crashcart/internal/guard"
+	"github.com/grunclepug/crashcart/internal/nm"
+	"github.com/grunclepug/crashcart/internal/packet"
+	"github.com/grunclepug/crashcart/internal/port"
+	"github.com/grunclepug/crashcart/internal/rootside"
+	"github.com/grunclepug/crashcart/internal/route"
+	"github.com/grunclepug/crashcart/internal/serve"
+)
+
+// share is 'crashcart share'.
+func share(ctx context.Context, u *ui, iface string, _ []string) (err error) {
+	if err := needs("nmcli", "networkmanager", "dnsmasq", "dnsmasq", "ip", "iproute2"); err != nil {
+		return err
+	}
+	p, err := port.Pick(iface)
+	if err != nil {
+		return err
+	}
+	s, err := begin(ctx, u, p)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, s.end(ctx)) }()
+	address, err := pickAddress(ctx, u, p)
+	if err != nil {
+		return err
+	}
+	sayRoot(u, p, "")
+	sock, err := rootside.Socket(ctx, p.Name)
+	if err != nil {
+		return err
+	}
+	conn, err := newConn(sock)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	seen := newClients(u, address)
+	return serving(u, p, conn, address, seen.packet, func(ctx context.Context) error {
+		if err := nm.Shared(ctx, p.Name, address); err != nil {
+			return err
+		}
+		return waitForServer(ctx, address.Addr(), dnsPort)
+	}).Run(ctx)
+}
+
+// pickAddress picks the laptop's address on the cable, in a subnet of its own.
+func pickAddress(ctx context.Context, u *ui, p port.Port) (netip.Prefix, error) {
+	routes, err := route.Load(ctx)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	if _, ok := routes.Internet(p.Name); !ok {
+		if routes.Default(p.Name) {
+			return netip.Prefix{}, fmt.Errorf("%s is what connects this laptop to the internet", p.Name)
+		}
+		u.say("This laptop has no internet connection to share: the machine will get an address, and nothing else.")
+	}
+	subnet, err := routes.FreeSubnet(p.Name)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	return netip.PrefixFrom(subnet.Addr().Next(), subnet.Bits()), nil
+}
+
+// serving returns a session that tells the user what it does.
+func serving(u *ui, p port.Port, conn *packet.Conn, address netip.Prefix, each func(packet.Packet), up func(context.Context) error) *serve.Session {
+	return &serve.Session{
+		Conn: conn, Own: p.MAC, Window: serve.Window, Link: p.Link,
+		Guard: func(ctx context.Context) (guard.Guard, error) { return newGuard(ctx, p) },
+		Up:    up,
+		Down: func(ctx context.Context) error {
+			_, err := nm.Remove(ctx)
+			return err
+		},
+		Packet: each,
+		State: func(s serve.State) {
+			switch s {
+			case serve.Waiting:
+				u.doing("Waiting for a link on %s.", p.Name)
+			case serve.Checking:
+				u.say("%s", linkName(p))
+				u.doing("Checking for %v that this isn't a real network.", serve.Window)
+			case serve.Starting:
+				u.doing("Setting up %s.", p.Name)
+			case serve.Serving:
+				u.say("Nothing else is on this cable, so %s now gives out addresses in %s. Ctrl-C ends that.", p.Name, address.Masked())
+				u.doing("Waiting for the machine to ask for an address.")
+			case serve.Lost:
+				u.say("The link was lost, so %s stopped giving out addresses. The next link is checked again.", p.Name)
+			}
+		},
+	}
+}
+
+// newGuard learns which networks the laptop is on now.
+func newGuard(ctx context.Context, p port.Port) (guard.Guard, error) {
+	routes, err := route.Load(ctx)
+	if err != nil {
+		return guard.Guard{}, err
+	}
+	var g guard.Guard
+	g.Subnets, g.Gateways = routes.Networks(p.Name)
+	g.MACs, err = route.GatewayMACs(ctx, g.Gateways, p.Name)
+	return g, err
+}
+
+// Ports of the server NetworkManager starts.
+const (
+	dnsPort  = 53
+	tftpPort = 69
+)
+
+// waitForServer waits until NetworkManager's dnsmasq has a UDP port open on
+// the cable's address. NetworkManager itself doesn't notice if it fails.
+func waitForServer(ctx context.Context, address netip.Addr, number int) error {
+	for range 50 {
+		b, err := os.ReadFile("/proc/net/udp")
+		if err != nil {
+			return err
+		}
+		if udpOpen(string(b), address, number) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return errors.New("NetworkManager's address server (dnsmasq) didn't start: 'journalctl -u NetworkManager' says why")
+}
+
+// udpOpen looks for a local address and port in the kernel's table, which has
+// addresses in hexadecimal and in memory order.
+func udpOpen(table string, address netip.Addr, number int) bool {
+	a := address.As4()
+	want := fmt.Sprintf(" %02X%02X%02X%02X:%04X ", a[3], a[2], a[1], a[0], number)
+	return strings.Contains(table, want)
+}
+
+// clients reports the machines that appear.
+type clients struct {
+	u       *ui
+	subnet  netip.Prefix
+	names   map[frame.MAC]string
+	known   map[frame.MAC]netip.Addr
+	strange map[frame.MAC]bool // has an address from elsewhere
+}
+
+// maxClients bounds the memory a device making up addresses can use.
+const maxClients = 1024
+
+func newClients(u *ui, address netip.Prefix) *clients {
+	return &clients{u: u, subnet: address.Masked(), names: map[frame.MAC]string{},
+		known: map[frame.MAC]netip.Addr{}, strange: map[frame.MAC]bool{}}
+}
+
+func (c *clients) packet(p packet.Packet) {
+	if len(c.names)+len(c.strange) > maxClients {
+		return
+	}
+	if d, ok := frame.FrameDHCP(p.Frame); ok {
+		switch {
+		case p.Sent && d.Reply && d.Type == frame.DHCPAck && c.subnet.Contains(d.YourIP):
+			if c.known[d.ClientMAC] == d.YourIP {
+				return // renewed
+			}
+			c.known[d.ClientMAC] = d.YourIP
+			name := ""
+			if n := c.names[d.ClientMAC]; n != "" {
+				name = ", " + n
+			}
+			c.u.doing("")
+			c.u.say("%-15s  %s%s", d.YourIP, machine(d.ClientMAC), name)
+		case !p.Sent && !d.Reply && d.Hostname != "":
+			c.names[d.ClientMAC] = d.Hostname
+		}
+		return
+	}
+	if p.Sent || p.Type != frame.TypeARP {
+		return
+	}
+	a, ok := frame.ParseARP(p.Payload)
+	if !ok || !a.SenderIP.IsGlobalUnicast() || c.subnet.Contains(a.SenderIP) || c.strange[a.SenderMAC] {
+		return
+	}
+	c.strange[a.SenderMAC] = true
+	c.u.say("%s has the fixed address %s, so it won't ask for one here. 'crashcart find' reaches it.", machine(a.SenderMAC), a.SenderIP)
+}
+
+// dockerRuns reports whether Docker is running.
+func dockerRuns(ctx context.Context) bool {
+	return exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", "docker.service").Run() == nil
+}

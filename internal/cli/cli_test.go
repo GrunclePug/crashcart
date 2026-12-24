@@ -1,0 +1,213 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/grunclepug/rig/teststub"
+
+	"github.com/grunclepug/crashcart/internal/frame"
+	ft "github.com/grunclepug/crashcart/internal/frametest"
+	"github.com/grunclepug/crashcart/internal/packet"
+	"github.com/grunclepug/crashcart/internal/route"
+	"github.com/grunclepug/crashcart/internal/where"
+)
+
+func TestArguments(t *testing.T) {
+	for _, tt := range []struct {
+		args []string
+		want string // in the error
+	}{
+		{nil, "which command"},
+		{[]string{"serve"}, `unknown command "serve"`},
+		{[]string{"share", "extra"}, `unexpected argument "extra"`},
+		{[]string{"boot", "a.iso", "b.iso"}, `unexpected argument "b.iso"`},
+		{[]string{"share", "--force"}, "force"},
+		{[]string{"--iface", "eth0", "share"}, "unknown command"},
+	} {
+		err := run(context.Background(), tt.args, "1", &ui{out: &bytes.Buffer{}})
+		var wrong usageError
+		if !errors.As(err, &wrong) || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%v: got %v", tt.args, err)
+		}
+	}
+}
+
+func TestNeeds(t *testing.T) {
+	e := teststub.New(t)
+	e.WriteExit("nmcli", 0, "", "")
+	e.IsolatePATH()
+	if err := needs("nmcli", "networkmanager"); err != nil {
+		t.Error(err)
+	}
+	err := needs("nmcli", "networkmanager", "dnsmasq", "dnsmasq", "/no/such/ipxe.pxe", "ipxe")
+	if err == nil || !strings.HasSuffix(err.Error(), "sudo pacman -S --needed dnsmasq ipxe") {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestOnlyCancelled(t *testing.T) {
+	broken := errors.New("broken")
+	for _, tt := range []struct {
+		err  error
+		want bool
+	}{
+		{context.Canceled, true},
+		{fmt.Errorf("sudo: %w", context.Canceled), true},
+		{errors.Join(context.Canceled, nil), true},
+		{errors.Join(context.Canceled, broken), false},
+		{errors.Join(errors.Join(context.Canceled, broken), nil), false},
+		{broken, false},
+	} {
+		if got := onlyCancelled(tt.err); got != tt.want {
+			t.Errorf("%v: got %v", tt.err, got)
+		}
+	}
+}
+
+func TestUI(t *testing.T) {
+	var b bytes.Buffer
+	u := &ui{out: &b, live: true}
+	u.doing("working")
+	u.say("one %d", 1)
+	u.doing("")
+	u.doing("")
+	const status, erase = "\x1b[?7lworking\x1b[?7h", "\r\x1b[K"
+	if want := status + erase + "one 1\n" + status + erase; b.String() != want {
+		t.Errorf("got  %q\nwant %q", b.String(), want)
+	}
+	b.Reset()
+	u = &ui{out: &b}
+	u.doing("working")
+	u.say("done")
+	if b.String() != "done\n" {
+		t.Errorf("not a terminal: %q", b.String())
+	}
+}
+
+func TestUDPOpen(t *testing.T) {
+	const table = `   sl  local_address rem_address   st tx_queue rx_queue
+  100: 01002A0A:0035 00000000:0000 07 00000000:00000000
+  101: 00000000:0043 00000000:0000 07 00000000:00000000
+`
+	a := netip.MustParseAddr("10.42.0.1")
+	if !udpOpen(table, a, 53) || udpOpen(table, a, 69) || udpOpen(table, a.Next(), 53) {
+		t.Error("misread the table")
+	}
+}
+
+func receive(t *testing.T, sent bool, b []byte) packet.Packet {
+	t.Helper()
+	f, ok := frame.Parse(b)
+	if !ok {
+		t.Fatal("bad test frame")
+	}
+	return packet.Packet{Frame: f, Sent: sent}
+}
+
+func TestClients(t *testing.T) {
+	var b bytes.Buffer
+	c := newClients(&ui{out: &b}, netip.MustParsePrefix("10.42.0.1/24"))
+	asks := receive(t, false, ft.Asks(ft.Option{Code: 12, Value: []byte("web1")}))
+	ack := ft.Offer(1, ft.Machine)
+	ack = bytes.Replace(ack, []byte{53, 1, frame.DHCPOffer}, []byte{53, 1, frame.DHCPAck}, 1)
+	ack = bytes.Replace(ack, []byte{192, 0, 2, 77}, []byte{10, 42, 0, 77}, 1)
+
+	c.packet(asks)
+	c.packet(receive(t, false, ack)) // not from this laptop
+	c.packet(receive(t, true, ft.Offer(1, ft.Machine)))
+	if b.Len() != 0 {
+		t.Errorf("printed %q too early", b.String())
+	}
+	c.packet(receive(t, true, ack))
+	c.packet(receive(t, true, ack)) // a renewal
+	fixed := receive(t, false, ft.ARP(false, frame.Broadcast, ft.Server, "192.0.2.5", "192.0.2.1"))
+	c.packet(fixed)
+	c.packet(fixed)
+	c.packet(receive(t, false, ft.ARP(false, frame.Broadcast, ft.Machine, "10.42.0.77", "10.42.0.1")))
+	want := "10.42.0.77       02:00:00:00:00:53 (private address), web1\n" +
+		"02:00:00:00:00:52 (private address) has the fixed address 192.0.2.5, so it won't ask for one here. 'crashcart find' reaches it.\n"
+	if b.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", b.String(), want)
+	}
+}
+
+func TestStages(t *testing.T) {
+	var b bytes.Buffer
+	s := &stages{u: &ui{out: &b}, seen: map[string]bool{}}
+	firmware := func(arch byte, more ...ft.Option) packet.Packet {
+		return receive(t, false, ft.Asks(append(more, ft.Option{Code: 60, Value: []byte("PXEClient:Arch:0000")},
+			ft.Option{Code: 93, Value: []byte{0, arch}})...))
+	}
+	s.packet(firmware(7))
+	s.packet(firmware(7))
+	s.packet(firmware(0, ft.Option{Code: 175, Value: []byte{1}})) // iPXE itself
+	s.packet(receive(t, false, ft.Asks()))
+	s.packet(firmware(11))
+	got := strings.Split(strings.TrimSpace(b.String()), "\n")
+	if len(got) != 2 || !strings.HasSuffix(got[0], "from the network: UEFI.") || !strings.Contains(got[1], "unsupported firmware (type 11)") {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestDescribe(t *testing.T) {
+	sw := frame.Neighbor{Protocol: "LLDP", Name: "sw1", Description: "Switch OS 1", Port: "ge7", PortNote: "desk 4",
+		VLAN: 20, VLANName: "office", Address: netip.MustParseAddr("192.0.2.9"), HasRoles: true, Bridge: true}
+	f, _ := frame.Parse(ft.Offer(1, ft.Machine))
+	offer, _ := frame.FrameDHCP(f)
+	for _, tt := range []struct {
+		name string
+		in   where.Report
+		want []string
+	}{
+		{"everything", where.Report{Neighbors: []frame.Neighbor{sw}, Tagged: []int{30, 40}, Servers: []frame.DHCP{offer}}, []string{
+			"Switch    sw1 (Switch OS 1)", "Port      ge7 (desk 4)", "VLAN      20 (office)", "Managed   192.0.2.9",
+			"Tagged    VLAN 30, 40", "DHCP      192.0.2.1 gives out addresses in 192.0.2.0/24, gateway 192.0.2.1, DNS 192.0.2.1"}},
+		{"nothing", where.Report{}, []string{
+			"Switch    none announced itself: it may not be a managed one, or not a switch at all", "DHCP      no server answered"}},
+		{"only a host", where.Report{Neighbors: []frame.Neighbor{{Name: "pc", Port: "eth0", HasRoles: true}}, SpanningTree: ft.Switch}, []string{
+			"Device    pc", "Port      eth0",
+			"Switch    02:00:00:00:00:51 (private address) sends spanning tree frames, but doesn't announce its name or port",
+			"DHCP      no server answered"}},
+	} {
+		if got := describe(tt.in); !slices.Equal(got, tt.want) {
+			t.Errorf("%s:\n%s", tt.name, strings.Join(got, "\n"))
+		}
+	}
+}
+
+func TestVital(t *testing.T) {
+	routes := route.Table{
+		{Dst: netip.MustParsePrefix("0.0.0.0/0"), Dev: "wlan0", Gateway: netip.MustParseAddr("192.0.2.1")},
+		{Dst: netip.MustParsePrefix("192.0.2.5/32"), Dev: "wlan0", Local: true},
+		{Dst: netip.MustParsePrefix("192.0.2.6/32"), Dev: "eth0", Local: true},
+	}
+	for a, want := range map[string]string{"192.0.2.1": "the gateway of wlan0", "192.0.2.5": "this laptop's own on wlan0", "192.0.2.6": "", "192.0.2.7": ""} {
+		if got := vital(routes, netip.MustParseAddr(a), "eth0"); got != want {
+			t.Errorf("%s: %q, want %q", a, got, want)
+		}
+	}
+	got := nameservers("# x\nnameserver 192.0.2.53\nnameserver fe80::1%wlan0\nsearch lan\nnameserver\n")
+	if len(got) != 2 || got[0] != netip.MustParseAddr("192.0.2.53") {
+		t.Errorf("nameservers %v", got)
+	}
+}
+
+func TestResolved(t *testing.T) {
+	const table = `IP address       HW type     Flags       HW address            Mask     Device
+192.0.2.7        0x1         0x2         02:00:00:00:00:07     *        wlan0
+192.0.2.8        0x1         0x0         00:00:00:00:00:00     *        wlan0
+192.0.2.9        0x1         0x2         02:00:00:00:00:09     *        eth0
+`
+	for a, want := range map[string]bool{"192.0.2.7": true, "192.0.2.8": false, "192.0.2.9": false, "192.0.2.10": false} {
+		if got := resolved(table, netip.MustParseAddr(a), "eth0"); got != want {
+			t.Errorf("%s: %v", a, got)
+		}
+	}
+}

@@ -1,0 +1,172 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/netip"
+	"path/filepath"
+	"strings"
+
+	"github.com/grunclepug/rig/xdg"
+
+	"github.com/grunclepug/crashcart/internal/frame"
+	"github.com/grunclepug/crashcart/internal/netboot"
+	"github.com/grunclepug/crashcart/internal/nm"
+	"github.com/grunclepug/crashcart/internal/packet"
+	"github.com/grunclepug/crashcart/internal/port"
+	"github.com/grunclepug/crashcart/internal/rootside"
+)
+
+// boot is 'crashcart boot'.
+func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
+	if err := needs("nmcli", "networkmanager", "dnsmasq", "dnsmasq", "ip", "iproute2", "bsdtar", "libarchive",
+		"gpgv", "gnupg", filepath.Join(rootside.TFTPRoot, "ipxe.pxe"), "ipxe"); err != nil {
+		return err
+	}
+	p, err := port.Pick(iface)
+	if err != nil {
+		return err
+	}
+	s, err := begin(ctx, u, p)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, s.end(ctx)) }()
+	address, err := pickAddress(ctx, u, p)
+	if err != nil {
+		return err
+	}
+	listener, err := netboot.Listen(ctx, p.Name, address.Addr())
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	base := netip.MustParseAddrPort(listener.Addr().String())
+
+	// Before the download, so that nobody has to come back for the password.
+	sayRoot(u, p, ", and to make NetworkManager answer network boot requests while this runs")
+	sock, root, err := rootside.StartBoot(ctx, p.Name, base)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	conn, err := newConn(sock)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	iso, arcus, remove, err := fetch(ctx, u, args)
+	if err != nil {
+		return err
+	}
+	defer remove()
+	stages := &stages{u: u, seen: map[string]bool{}}
+	handler, err := netboot.Handler(iso, arcus, base, stages.report)
+	if err != nil {
+		return err
+	}
+
+	// If the web server ends, so does the session.
+	ctx2, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	go func() { cancel(netboot.Serve(ctx2, listener, http.Handler(handler))) }()
+
+	u.say("Turn the target on and have it boot from the network (PXE), with Secure Boot off.")
+	seen := newClients(u, address)
+	err = serving(u, p, conn, address, func(p packet.Packet) {
+		stages.packet(p)
+		seen.packet(p)
+	}, func(ctx context.Context) error {
+		// dnsmasq reads the settings once, when it starts. That it has TFTP
+		// open shows that it did.
+		if err := root.Write(); err != nil {
+			return err
+		}
+		err := nm.Shared(ctx, p.Name, address)
+		if err == nil {
+			err = waitForServer(ctx, address.Addr(), tftpPort)
+		}
+		return errors.Join(err, root.Remove())
+	}).Run(ctx2)
+	if cause := context.Cause(ctx2); ctx.Err() == nil && cause != nil && errors.Is(err, context.Canceled) {
+		return cause
+	}
+	return err
+}
+
+// fetch gets the files to serve. remove deletes those that aren't kept.
+func fetch(ctx context.Context, u *ui, args []string) (iso, arcus string, remove func(), err error) {
+	cache, err := xdg.CacheDir("crashcart")
+	if err != nil {
+		return "", "", nil, err
+	}
+	f := &netboot.Fetcher{
+		Dir: cache, Mirror: netboot.Mirror, Client: &http.Client{}, Say: u.say,
+		Progress: func(what string, done, total int64) {
+			switch {
+			case total > 0:
+				u.doing("%s: %d%% of %s", what, done*100/total, megabytes(total))
+			case done > 0:
+				u.doing("%s: %s", what, megabytes(done))
+			default:
+				u.doing("%s", what)
+			}
+		},
+	}
+	defer u.doing("")
+	if arcus, err = f.Arcus(ctx); err != nil {
+		return "", "", nil, err
+	}
+	remove = func() {}
+	if len(args) > 0 {
+		iso, remove, err = f.GivenISO(ctx, args[0])
+	} else {
+		iso, err = f.ISO(ctx)
+	}
+	return iso, arcus, remove, err
+}
+
+// stages reports how far the target has come.
+type stages struct {
+	u    *ui
+	seen map[string]bool // firmware that was reported
+}
+
+// packet notices the firmware asking for a network boot. After that, the
+// target's requests to the web server show where it is.
+func (s *stages) packet(p packet.Packet) {
+	d, ok := frame.FrameDHCP(p.Frame)
+	if !ok || d.Reply || p.Sent || !strings.HasPrefix(d.Class, "PXEClient") || d.IPXE || len(s.seen) > maxClients {
+		return
+	}
+	firmware := ""
+	switch d.Arch {
+	case 0:
+		firmware = "BIOS"
+	case 7, 9:
+		firmware = "UEFI"
+	default:
+		firmware = fmt.Sprintf("unsupported firmware (type %d): only BIOS and 64-bit x86 UEFI can boot this", d.Arch)
+	}
+	if key := d.ClientMAC.String() + firmware; !s.seen[key] {
+		s.seen[key] = true
+		s.u.say("%s asks to boot from the network: %s.", machine(d.ClientMAC), firmware)
+	}
+}
+
+func (s *stages) report(st netboot.Stage) {
+	if st.Total > 0 {
+		if st.Done >= st.Total {
+			s.u.doing("")
+			return
+		}
+		s.u.doing("%s: %d%% of %s", st.Client, st.Done*100/st.Total, megabytes(st.Total))
+		return
+	}
+	if st.What != "" {
+		s.u.say("%s: %s", st.Client, st.What)
+	}
+}

@@ -1,0 +1,250 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/grunclepug/crashcart/internal/find"
+	"github.com/grunclepug/crashcart/internal/frame"
+	"github.com/grunclepug/crashcart/internal/nm"
+	"github.com/grunclepug/crashcart/internal/packet"
+	"github.com/grunclepug/crashcart/internal/port"
+	"github.com/grunclepug/crashcart/internal/rootside"
+	"github.com/grunclepug/crashcart/internal/route"
+)
+
+// findDevice is 'crashcart find'.
+func findDevice(ctx context.Context, u *ui, iface string, _ []string) (err error) {
+	if err := needs("nmcli", "networkmanager", "ip", "iproute2"); err != nil {
+		return err
+	}
+	p, err := port.Pick(iface)
+	if err != nil {
+		return err
+	}
+	s, err := begin(ctx, u, p)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, s.end(ctx)) }()
+	sayRoot(u, p, "")
+	sock, err := rootside.Socket(ctx, p.Name)
+	if err != nil {
+		return err
+	}
+	conn, err := newConn(sock)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := waitForLink(ctx, u, p); err != nil {
+		return err
+	}
+	u.say("%s", linkName(p))
+
+	search := &find.Search{
+		Conn: conn, Own: p.MAC, Up: linkUp(p),
+		AsksDHCP: func(m frame.MAC, hostname string) {
+			if hostname != "" {
+				hostname = ", " + hostname
+			}
+			u.say("%s%s asks for an address, so it has none yet: 'crashcart share' gives it one.", machine(m), hostname)
+		},
+		Progress: func(s string) { u.doing("Looking for a device: %s.", s) },
+	}
+	devices, err := search.Run(ctx, func(d find.Device) {
+		u.say("Found %s, so far with only an IPv6 address.", machine(d.MAC))
+		if err := nm.Manual(ctx, p.Name, netip.Prefix{}, netip.Addr{}); err != nil {
+			u.say("Can't reach it over IPv6: %v", err)
+			return
+		}
+		reach(ctx, u, d.Link.WithZone(p.Name))
+	})
+	u.doing("")
+	if err != nil {
+		return err
+	}
+	if len(devices) == 0 || !devices[0].Addr.IsValid() {
+		u.say("Nothing on this cable has an IPv4 address, or it doesn't answer.")
+		return nil
+	}
+	d := devices[0]
+	u.say("Found %s at %s.", machine(d.MAC), d.Addr)
+	for _, other := range devices[1:min(len(devices), 10)] {
+		if other.Addr.IsValid() {
+			u.say("Also there: %s at %s.", machine(other.MAC), other.Addr)
+		}
+	}
+	if err := join(ctx, u, p, conn, d); err != nil {
+		return err
+	}
+	reach(ctx, u, d.Addr)
+	u.say("Ctrl-C puts %s back.", p.Name)
+	<-ctx.Done()
+	return nil
+}
+
+// join gives the laptop an address next to the device's.
+func join(ctx context.Context, u *ui, p port.Port, conn *packet.Conn, d find.Device) error {
+	routes, err := route.Load(ctx)
+	if err != nil {
+		return err
+	}
+	bits := 24 // a guess, unless the device's DHCP server said
+	switch {
+	case d.Bits >= 8 && d.Bits <= 30:
+		bits = d.Bits
+	case d.Addr.IsLinkLocalUnicast():
+		bits = 16
+	}
+	subnet := netip.PrefixFrom(d.Addr, bits).Masked()
+	candidates := slices.DeleteFunc(route.Near(d.Addr), func(a netip.Addr) bool { return !subnet.Contains(a) })
+
+	var only netip.Addr
+	if r, overlaps := routes.Overlaps(subnet, p.Name); overlaps {
+		// The device's network is one the laptop already uses elsewhere. Only
+		// the way to the device itself may change.
+		if why := vital(routes, d.Addr, p.Name); why != "" {
+			return fmt.Errorf("the device's address %s is also %s, so %s can't lead there without cutting that off: "+
+				"connect this laptop to another network (or none) and try again", d.Addr, why, p.Name)
+		}
+		only = d.Addr
+		bits = 32
+		candidates = slices.DeleteFunc(candidates, func(a netip.Addr) bool { return vital(routes, a, p.Name) != "" })
+		candidates = unusedElsewhere(ctx, candidates[:min(len(candidates), 16)], p.Name)
+		u.say("Its network overlaps %s on %s, so only %s goes over the cable.", r.Dst, r.Dev, d.Addr)
+	}
+	own, err := find.Free(ctx, conn, p.MAC, candidates)
+	if err != nil {
+		return err
+	}
+	if err := nm.Manual(ctx, p.Name, netip.PrefixFrom(own, bits), only); err != nil {
+		return err
+	}
+	u.say("This laptop is %s on %s.", own, p.Name)
+	return nil
+}
+
+// vital returns what the laptop's other connections need an address for, or
+// "": taking it over the cable would break them.
+func vital(routes route.Table, a netip.Addr, dev string) string {
+	for _, r := range routes {
+		if r.Dev == dev {
+			continue
+		}
+		if r.Gateway == a {
+			return "the gateway of " + r.Dev
+		}
+		if r.Local && r.Dst.IsSingleIP() && r.Dst.Addr() == a {
+			return "this laptop's own on " + r.Dev
+		}
+	}
+	for _, file := range []string{"/etc/resolv.conf", "/run/NetworkManager/no-stub-resolv.conf"} {
+		b, _ := os.ReadFile(file)
+		if slices.Contains(nameservers(string(b)), a) {
+			return "this laptop's DNS server"
+		}
+	}
+	return ""
+}
+
+func nameservers(resolvConf string) []netip.Addr {
+	var out []netip.Addr
+	for line := range strings.Lines(resolvConf) {
+		if f := strings.Fields(line); len(f) >= 2 && f[0] == "nameserver" {
+			if a, err := netip.ParseAddr(f[1]); err == nil {
+				out = append(out, a)
+			}
+		}
+	}
+	return out
+}
+
+// unusedElsewhere keeps the addresses that no machine on another network has:
+// it sends each a packet, and looks for whom the kernel found an owner.
+func unusedElsewhere(ctx context.Context, candidates []netip.Addr, dev string) []netip.Addr {
+	for _, a := range candidates {
+		if c, err := net.Dial("udp4", netip.AddrPortFrom(a, 9).String()); err == nil {
+			c.Write([]byte{0})
+			c.Close()
+		}
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(1500 * time.Millisecond):
+	}
+	table, err := os.ReadFile("/proc/net/arp")
+	if err != nil {
+		return nil
+	}
+	return slices.DeleteFunc(candidates, func(a netip.Addr) bool { return resolved(string(table), a, dev) })
+}
+
+// resolved looks an address up in the kernel's ARP table, except on dev.
+func resolved(table string, a netip.Addr, dev string) bool {
+	for line := range strings.Lines(table) {
+		f := strings.Fields(line)
+		if len(f) == 6 && f[0] == a.String() && f[5] != dev && f[2] != "0x0" {
+			return true
+		}
+	}
+	return false
+}
+
+// services are what the device is tried for.
+var services = []struct {
+	port int
+	how  func(a netip.Addr) string
+}{
+	{22, func(a netip.Addr) string { return "ssh <user>@" + a.String() }},
+	{80, func(a netip.Addr) string { return "http://" + host(a) + "/" }},
+	{443, func(a netip.Addr) string { return "https://" + host(a) + "/" }},
+	{8006, func(a netip.Addr) string { return "https://" + host(a) + ":8006/  (Proxmox VE)" }},
+	{8443, func(a netip.Addr) string { return "https://" + host(a) + ":8443/" }},
+}
+
+func host(a netip.Addr) string {
+	if a.Is6() {
+		return "[" + a.String() + "]"
+	}
+	return a.String()
+}
+
+// reach tries the usual ports and prints how to get in.
+func reach(ctx context.Context, u *ui, a netip.Addr) {
+	u.doing("Trying its web and SSH ports.")
+	open := make([]bool, len(services))
+	var wg sync.WaitGroup
+	for i, s := range services {
+		wg.Go(func() {
+			d := net.Dialer{Timeout: 3 * time.Second}
+			c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(a.String(), strconv.Itoa(s.port)))
+			if err == nil {
+				c.Close()
+				open[i] = true
+			}
+		})
+	}
+	wg.Wait()
+	u.doing("")
+	if ctx.Err() != nil {
+		return
+	}
+	if !slices.Contains(open, true) {
+		u.say("  It has none of the ports 22, 80, 443, 8006 and 8443 open. Its address is %s.", a)
+	}
+	for i, s := range services {
+		if open[i] {
+			u.say("  %s", s.how(a))
+		}
+	}
+}

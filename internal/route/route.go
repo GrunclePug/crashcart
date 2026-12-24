@@ -198,3 +198,13 @@ func Near(device netip.Addr) []netip.Addr {
 	}
 	return out
 }
+
+// Default reports whether a default route goes over dev.
+func (t Table) Default(dev string) bool {
+	for _, r := range t {
+		if r.Dst.Bits() == 0 && r.Dev == dev {
+			return true
+		}
+	}
+	return false
+}
