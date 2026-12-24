@@ -152,11 +152,10 @@ func cleanUp(ctx context.Context, u *ui, file string) (bool, error) {
 			return found, err
 		}
 	}
+	var left error // but the rest matters more
 	if dir, err := shellDir(); err == nil {
-		old, err := shell.Remove(dir)
-		if err != nil {
-			u.say("%v", err) // the rest matters more
-		}
+		var old bool
+		old, left = shell.Remove(dir)
 		found = found || old
 	}
 	if dir, err := xdg.CacheDir("crashcart"); err == nil {
@@ -169,11 +168,9 @@ func cleanUp(ctx context.Context, u *ui, file string) (bool, error) {
 	if rootside.Leftover() { // last, as the user may not want to type a password
 		found = true
 		u.say("Root is needed to put back the network settings a killed session changed.")
-		if err := rootside.Clean(ctx); err != nil {
-			return found, err
-		}
+		left = errors.Join(left, rootside.Clean(ctx))
 	}
-	return found, nil
+	return found, left
 }
 
 // stop is 'crashcart stop'.

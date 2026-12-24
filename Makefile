@@ -25,6 +25,7 @@ test:
 # Fuzzes the parsers that read frames from the cable.
 fuzz:
 	$(GO) test ./internal/frame -run '^$$' -fuzz '^FuzzDecode$$' -fuzztime $(FUZZTIME)
+	$(GO) test ./internal/record -run '^$$' -fuzz '^FuzzHeaders$$' -fuzztime $(FUZZTIME)
 
 # Real packets over veth pairs in a network namespace of its own. Needs no
 # root, only unprivileged user namespaces.

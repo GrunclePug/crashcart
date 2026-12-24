@@ -140,9 +140,15 @@ func headers(b []byte) (n int, whole bool) {
 	return n + min(8, len(ip.Payload)), false // with the ports; a later fragment has none
 }
 
+const redirect = 137
+
 // isDiscovery is false for other ICMPv6, which may quote somebody's packet.
 func isDiscovery(ip frame.IP) bool {
-	return ip.Protocol == frame.ProtoICMPv6 && len(ip.Payload) > 0 && ip.Payload[0] >= 130 && ip.Payload[0] <= 143
+	if ip.Protocol != frame.ProtoICMPv6 || len(ip.Payload) == 0 {
+		return false
+	}
+	kind := ip.Payload[0]
+	return kind >= 130 && kind <= 143 && kind != redirect
 }
 
 func isBoot(port uint16) bool { return port >= 67 && port <= 69 }
