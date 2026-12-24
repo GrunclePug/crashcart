@@ -89,9 +89,9 @@ func Handler(iso, arcus string, base netip.AddrPort, report func(Stage)) (http.H
 			// archiso first asks for one byte of it, to see if it is there.
 			if name == rootFile && r.Method == http.MethodGet && r.Header.Get("Range") == "" {
 				report(stage)
-				w = &meter{ResponseWriter: w, report: func(n int64) {
-					report(Stage{Client: stage.Client, Done: n, Total: info.Size()})
-				}}
+				progress := func(n int64) { report(Stage{Client: stage.Client, Done: n, Total: info.Size()}) }
+				w = &meter{ResponseWriter: w, report: progress}
+				defer progress(info.Size()) // it's over, even if the target gave up
 			} else if name != rootFile {
 				report(stage)
 			}

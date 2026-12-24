@@ -99,10 +99,10 @@ func (g *Guard) checkSource(f frame.Frame) string {
 }
 
 // Probes returns the frames that bring out what Check looks for: a DHCP
-// discover, an announcement that switches answer with their own, and a
-// question for each gateway the laptop uses elsewhere.
+// discover, an announcement that switches answer with their own, a question for
+// IPv6 routers, and one for each gateway the laptop uses elsewhere.
 func (g *Guard) Probes(own frame.MAC, xid uint32) [][]byte {
-	probes := [][]byte{frame.Discover(own, xid), frame.Announce(own)}
+	probes := [][]byte{frame.Discover(own, xid), frame.Announce(own), frame.RouterSolicit(own)}
 	for _, a := range g.Gateways {
 		probes = append(probes, frame.ARPProbe(own, a))
 	}

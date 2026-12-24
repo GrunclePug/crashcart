@@ -36,6 +36,15 @@ func TestReport(t *testing.T) {
 	}
 }
 
+// TestMerge takes a device that says its MAC over LLDP, and more over CDP, for
+// what the second says.
+func TestMerge(t *testing.T) {
+	r := report(t, ft.LLDP(ft.LLDPOptions{Bare: true}), ft.CDP(0, 1))
+	if len(r.Neighbors) != 1 || !Switch(r.Neighbors[0]) {
+		t.Errorf("got %+v", r.Neighbors)
+	}
+}
+
 func TestRemaining(t *testing.T) {
 	full := ft.LLDP(ft.LLDPOptions{Roles: true, Enabled: 1 << 2, VLAN: 20})
 	noVLAN := ft.LLDP(ft.LLDPOptions{Roles: true, Enabled: 1 << 2})

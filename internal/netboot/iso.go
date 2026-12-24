@@ -54,21 +54,29 @@ type Fetcher struct {
 }
 
 // ISO returns a directory with the current ISO's network boot files,
-// downloading and checking the ISO if the cache doesn't have it. Without a
-// connection the newest cached one is used.
+// downloading and checking the ISO if the cache doesn't have it. If that fails,
+// the newest cached one is used, which was checked when it came.
 func (f *Fetcher) ISO(ctx context.Context) (string, error) {
 	images := filepath.Join(f.Dir, "iso")
+	dir, err := f.latestISO(ctx, images)
+	if err == nil {
+		return dir, nil
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	cached := newest(images)
+	if cached == "" {
+		return "", fmt.Errorf("get the current Arch ISO: %w", err)
+	}
+	f.Say("Can't get the current Arch ISO (%v), so using the cached %s.", err, filepath.Base(cached))
+	return cached, nil
+}
+
+func (f *Fetcher) latestISO(ctx context.Context, images string) (string, error) {
 	name, err := f.currentISO(ctx)
 	if err != nil {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		cached := newest(images)
-		if cached == "" {
-			return "", fmt.Errorf("find the current Arch ISO: %w", err)
-		}
-		f.Say("Can't reach the Arch mirror (%v), so using the cached %s.", err, filepath.Base(cached))
-		return cached, nil
+		return "", err
 	}
 	dir := filepath.Join(images, strings.TrimSuffix(name, ".iso"))
 	if exists(dir) {
@@ -110,6 +118,20 @@ func (f *Fetcher) ISO(ctx context.Context) (string, error) {
 		}
 	}
 	return dir, nil
+}
+
+// Clean deletes the unfinished and temporary files of a killed session from a
+// cache directory, and reports whether there were any.
+func Clean(dir string) (bool, error) {
+	fresh, _ := filepath.Glob(filepath.Join(dir, "iso", ".new-*"))
+	given, _ := filepath.Glob(filepath.Join(dir, "given-*"))
+	left := append(fresh, given...)
+	for _, d := range left {
+		if err := os.RemoveAll(d); err != nil {
+			return true, err
+		}
+	}
+	return len(left) > 0, nil
 }
 
 // GivenISO extracts an image the user chose into the cache. Its signature is

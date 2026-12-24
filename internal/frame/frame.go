@@ -190,6 +190,11 @@ func IsRouterAdvert(ip IP) bool {
 	return ip.Protocol == ProtoICMPv6 && len(ip.Payload) >= 16 && ip.Payload[0] == 134
 }
 
+// IsRouterSolicit reports whether ip is a question for IPv6 routers.
+func IsRouterSolicit(ip IP) bool {
+	return ip.Protocol == ProtoICMPv6 && len(ip.Payload) >= 8 && ip.Payload[0] == 133
+}
+
 // IsEAPRequest reports whether f asks for a login, which only a switch with
 // port security (802.1X) does.
 func IsEAPRequest(f Frame) bool {

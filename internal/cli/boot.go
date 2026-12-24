@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -24,6 +25,11 @@ func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
 	if err := needs("nmcli", "networkmanager", "dnsmasq", "dnsmasq", "ip", "iproute2", "bsdtar", "libarchive",
 		"gpgv", "gnupg", filepath.Join(rootside.TFTPRoot, "ipxe.pxe"), "ipxe"); err != nil {
 		return err
+	}
+	if len(args) > 0 { // before asking for a password
+		if _, err := os.Stat(args[0]); err != nil {
+			return err
+		}
 	}
 	p, err := port.Pick(iface)
 	if err != nil {
@@ -77,15 +83,7 @@ func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
 	u.say("Turn the target on and have it boot from the network (PXE), with Secure Boot off.")
 	seen := newClients(u, address)
 	ready := false
-	session := serving(u, p, conn, address, func(f packet.Packet) {
-		// The link drops when iPXE takes over the target's network card, and
-		// the check of the new one takes longer than iPXE's patience.
-		if d, ok := frame.FrameDHCP(f.Frame); ok && !f.Sent && d.Type == frame.DHCPDiscover && d.IPXE {
-			conn.Write(frame.Hold(d.ClientMAC, p.MAC, ready)) // if it fails, iPXE asks again
-		}
-		stages.packet(f)
-		seen.packet(f)
-	}, func(ctx context.Context) error {
+	session := serving(u, p, conn, address, seen, func(ctx context.Context) error {
 		// dnsmasq reads the settings once, when it starts. That it has TFTP
 		// open shows that it did.
 		if err := root.Write(); err != nil {
@@ -97,6 +95,15 @@ func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
 		}
 		return errors.Join(err, root.Remove())
 	})
+	session.Packet = func(f packet.Packet) {
+		// The link drops when iPXE takes over the target's network card, and
+		// the check of the new one takes longer than iPXE's patience.
+		if d, ok := frame.FrameDHCP(f.Frame); ok && !f.Sent && d.Type == frame.DHCPDiscover && d.IPXE {
+			conn.Write(frame.Hold(d.ClientMAC, p.MAC, ready)) // if it fails, iPXE asks again
+		}
+		stages.packet(f)
+		seen.packet(f)
+	}
 	report := session.State
 	session.State = func(s serve.State) {
 		ready = s == serve.Serving

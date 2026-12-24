@@ -75,7 +75,7 @@ func TestCheck(t *testing.T) {
 func TestProbes(t *testing.T) {
 	g := Guard{Gateways: []netip.Addr{netip.MustParseAddr("192.168.1.1")}}
 	probes := g.Probes(ft.Machine, 5)
-	if len(probes) != 3 {
+	if len(probes) != 4 {
 		t.Fatalf("%d probes", len(probes))
 	}
 	f, _ := frame.Parse(probes[0])
@@ -87,7 +87,11 @@ func TestProbes(t *testing.T) {
 		t.Errorf("second probe: %+v", n)
 	}
 	f, _ = frame.Parse(probes[2])
+	if ip, ok := frame.ParseIP(f); !ok || !frame.IsRouterSolicit(ip) || !ip.Src.IsUnspecified() || ip.Dst != netip.MustParseAddr("ff02::2") {
+		t.Errorf("third probe: %+v", ip)
+	}
+	f, _ = frame.Parse(probes[3])
 	if a, ok := frame.ParseARP(f.Payload); !ok || a.TargetIP != g.Gateways[0] {
-		t.Errorf("third probe: %+v", a)
+		t.Errorf("fourth probe: %+v", a)
 	}
 }

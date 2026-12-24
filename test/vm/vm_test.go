@@ -569,6 +569,7 @@ func testBoot(t *testing.T, uefi bool) {
 	}
 	m.shows(t, 2*time.Minute, "loading the ISO's root filesystem")
 	if uefi {
+		m.shows(t, time.Minute, "% of")
 		eventually(t, 3*time.Minute, "the root filesystem is loaded", func() error {
 			if s := m.screen(); strings.Contains(s, "% of") {
 				return fmt.Errorf("it shows\n%s", s)

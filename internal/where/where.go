@@ -60,10 +60,14 @@ func (r *Report) add(f frame.Frame, xid uint32) bool {
 		news = news || merged != r.Neighbors[i]
 		r.Neighbors[i] = merged
 	}
-	if d, ok := frame.FrameDHCP(f); ok && d.Reply && d.Type == frame.DHCPOffer && d.XID == xid && len(r.Servers) < maxNeighbors &&
-		!slices.ContainsFunc(r.Servers, func(o frame.DHCP) bool { return o.Server == d.Server }) {
-		r.Servers = append(r.Servers, d)
-		news = true
+	if d, ok := frame.FrameDHCP(f); ok && d.Reply && d.Type == frame.DHCPOffer && d.XID == xid && len(r.Servers) < maxNeighbors {
+		if ip, ok := frame.ParseIP(f); ok && !d.Server.IsValid() {
+			d.Server = ip.Src
+		}
+		if !slices.ContainsFunc(r.Servers, func(o frame.DHCP) bool { return o.Server == d.Server }) {
+			r.Servers = append(r.Servers, d)
+			news = true
+		}
 	}
 	return news
 }
@@ -88,6 +92,7 @@ func merge(a, b frame.Neighbor) frame.Neighbor {
 	}
 	a.HasRoles = a.HasRoles || b.HasRoles
 	a.Bridge = a.Bridge || b.Bridge
+	a.Card = a.Card && b.Card
 	return a
 }
 

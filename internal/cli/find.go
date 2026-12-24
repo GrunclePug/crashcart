@@ -79,12 +79,19 @@ func findOnce(ctx context.Context, u *ui, p port.Port, conn *packet.Conn) error 
 		},
 		Progress: func(s string) { u.doing("Looking for a device: %s.", s) },
 	}
+	overIPv6, drops := false, 0
 	devices, err := search.Run(ctx, func(d find.Device) {
 		u.say("Found %s, so far with only an IPv6 address.", machine(d.MAC))
+		link, err := p.Link()
+		if err != nil {
+			return
+		}
+		drops = link.Drops
 		if err := nm.Manual(ctx, p.Name, netip.Prefix{}, netip.Addr{}); err != nil {
 			u.say("Can't reach it over IPv6: %v", err)
 			return
 		}
+		overIPv6 = true
 		reach(ctx, u, d.Link.WithZone(p.Name))
 	})
 	u.doing("")
@@ -93,6 +100,10 @@ func findOnce(ctx context.Context, u *ui, p port.Port, conn *packet.Conn) error 
 	}
 	if len(devices) == 0 || !devices[0].Addr.IsValid() {
 		u.say("Nothing on this cable has an IPv4 address, or it doesn't answer.")
+		if overIPv6 {
+			u.say("Ctrl-C puts %s back.", p.Name)
+			return untilLost(ctx, p, drops)
+		}
 		return nil
 	}
 	link, err := p.Link()

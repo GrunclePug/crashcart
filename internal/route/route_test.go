@@ -70,6 +70,13 @@ func TestNetworks(t *testing.T) {
 	}
 }
 
+func TestNexthops(t *testing.T) {
+	routes := table(t, `[{"dst":"10.1.0.0/16","nexthops":[{"dev":"eth0","gateway":"192.0.2.1"},{"dev":"eth0","gateway":"192.0.2.2"}]}]`)
+	if r, ok := routes.Overlaps(netip.MustParsePrefix("10.1.0.0/24"), "eth0"); ok || len(routes) != 2 {
+		t.Errorf("overlaps %+v, routes %+v", r, routes)
+	}
+}
+
 func TestOverlaps(t *testing.T) {
 	routes := table(t, sample)
 	if r, ok := routes.Overlaps(netip.MustParsePrefix("192.168.1.77/32"), "eth0"); !ok || r.Dev != "wlan0" {

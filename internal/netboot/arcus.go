@@ -14,8 +14,8 @@ import (
 var arcusFiles = []string{"arcus-install", "arcus"}
 
 // Arcus returns a directory with the latest release's installer and manager,
-// checked against the release's checksums. Without a connection the newest
-// cached release is used.
+// checked against the release's checksums. If that fails, the newest cached
+// release is used.
 func (f *Fetcher) Arcus(ctx context.Context) (string, error) {
 	return f.arcus(ctx, selfupdate.Config{
 		ReleaseURL:    selfupdate.GitHubLatestURL("grunclepug", "arcus"),
@@ -26,6 +26,22 @@ func (f *Fetcher) Arcus(ctx context.Context) (string, error) {
 
 func (f *Fetcher) arcus(ctx context.Context, cfg selfupdate.Config) (string, error) {
 	releases := filepath.Join(f.Dir, "arcus")
+	dir, err := f.latestArcus(ctx, cfg, releases)
+	if err == nil {
+		return dir, nil
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	cached := newestRelease(releases)
+	if cached == "" {
+		return "", fmt.Errorf("get the latest arcus release: %w", err)
+	}
+	f.Say("Can't get the latest arcus release (%v), so using the cached %s.", err, filepath.Base(cached))
+	return cached, nil
+}
+
+func (f *Fetcher) latestArcus(ctx context.Context, cfg selfupdate.Config, releases string) (string, error) {
 	cfg.AssetName = arcusFiles[0]
 	u, err := selfupdate.New(cfg)
 	if err != nil {
@@ -34,15 +50,7 @@ func (f *Fetcher) arcus(ctx context.Context, cfg selfupdate.Config) (string, err
 	f.Progress("looking for the latest arcus release", 0, 0)
 	release, err := u.Latest(ctx)
 	if err != nil {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		cached := newestRelease(releases)
-		if cached == "" {
-			return "", fmt.Errorf("find the latest arcus release: %w", err)
-		}
-		f.Say("Can't look up the latest arcus release (%v), so using the cached %s.", err, filepath.Base(cached))
-		return cached, nil
+		return "", err
 	}
 	version, ok := release.Version()
 	if !ok {

@@ -49,8 +49,7 @@ func share(ctx context.Context, u *ui, iface string, _ []string) (err error) {
 	}
 	defer conn.Close()
 
-	seen := newClients(u, address)
-	return serving(u, p, conn, address, seen.packet, func(ctx context.Context) error {
+	return serving(u, p, conn, address, newClients(u, address), func(ctx context.Context) error {
 		if err := shareWith(ctx, p, address); err != nil {
 			return err
 		}
@@ -93,7 +92,7 @@ func shareWith(ctx context.Context, p port.Port, address netip.Prefix) error {
 }
 
 // serving returns a session that tells the user what it does.
-func serving(u *ui, p port.Port, conn *packet.Conn, address netip.Prefix, each func(packet.Packet), up func(context.Context) error) *serve.Session {
+func serving(u *ui, p port.Port, conn *packet.Conn, address netip.Prefix, seen *clients, up func(context.Context) error) *serve.Session {
 	return &serve.Session{
 		Conn: conn, Own: p.MAC, Window: serve.Window, Link: p.Link,
 		Guard: func(ctx context.Context) (guard.Guard, error) { return newGuard(ctx, p) },
@@ -102,7 +101,7 @@ func serving(u *ui, p port.Port, conn *packet.Conn, address netip.Prefix, each f
 			_, err := nm.Remove(ctx)
 			return err
 		},
-		Packet: each,
+		Packet: seen.packet,
 		State: func(s serve.State) {
 			switch s {
 			case serve.Waiting:
@@ -114,6 +113,7 @@ func serving(u *ui, p port.Port, conn *packet.Conn, address netip.Prefix, each f
 				u.doing("Setting up %s.", p.Name)
 			case serve.Serving:
 				u.say("Nothing else is on this cable, so %s now gives out addresses in %s. Ctrl-C ends that.", p.Name, address.Masked())
+				clear(seen.known) // report the machine again, maybe it is another one
 				u.doing("Waiting for the machine to ask for an address.")
 			case serve.Lost:
 				u.say("The link was lost, so %s stopped giving out addresses. The next link is checked again.", p.Name)
@@ -220,7 +220,8 @@ func (c *clients) packet(p packet.Packet) {
 		return
 	}
 	c.strange[a.SenderMAC] = true
-	c.u.say("%s has the fixed address %s, so it won't ask for one here. 'crashcart find' reaches it.", machine(a.SenderMAC), a.SenderIP)
+	c.u.say("%s uses the address %s, which isn't from here. If it doesn't ask for a new one, 'crashcart find' reaches it.",
+		machine(a.SenderMAC), a.SenderIP)
 }
 
 // sayDocker warns about Docker's firewall, which drops everything it doesn't

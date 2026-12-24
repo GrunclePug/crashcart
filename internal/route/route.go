@@ -70,7 +70,9 @@ func parse(out []byte) (Table, error) {
 			route.Dst = netip.PrefixFrom(a, 32)
 		}
 		route.Gateway, _ = netip.ParseAddr(r.Gateway)
-		t = append(t, route)
+		if len(r.Nexthops) == 0 {
+			t = append(t, route)
+		}
 		for _, hop := range r.Nexthops {
 			route.Dev = hop.Dev
 			route.Gateway, _ = netip.ParseAddr(hop.Gateway)

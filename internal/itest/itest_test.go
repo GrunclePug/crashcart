@@ -202,6 +202,14 @@ func TestGuardRefuses(t *testing.T) {
 			repeat(t, far, ft.ARP(false, frame.Broadcast, ft.Machine, "192.168.1.40", "192.168.1.41"))
 			repeat(t, far, ft.ARP(false, frame.Broadcast, ft.Server, "192.168.1.42", "192.168.1.41"))
 		}, "already on their network"},
+		{"IPv6 router", func(t *testing.T, far *packet.Conn) {
+			play(t, far, func(p packet.Packet) []byte {
+				if ip, ok := frame.ParseIP(p.Frame); ok && frame.IsRouterSolicit(ip) {
+					return ft.RouterAdvert()
+				}
+				return nil
+			})
+		}, "announces an IPv6 network"},
 		{"silent wifi gateway", func(t *testing.T, far *packet.Conn) {
 			play(t, far, func(p packet.Packet) []byte {
 				if a, ok := frame.ParseARP(p.Payload); ok && a.TargetIP == netip.MustParseAddr("192.168.1.1") {

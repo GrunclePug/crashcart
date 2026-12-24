@@ -15,6 +15,7 @@ import (
 	"github.com/grunclepug/rig/flock"
 	"github.com/grunclepug/rig/xdg"
 
+	"github.com/grunclepug/crashcart/internal/netboot"
 	"github.com/grunclepug/crashcart/internal/nm"
 	"github.com/grunclepug/crashcart/internal/port"
 	"github.com/grunclepug/crashcart/internal/rootside"
@@ -142,6 +143,13 @@ func cleanUp(ctx context.Context, u *ui, file string) (bool, error) {
 		if err := os.Remove(file); err != nil {
 			return found, err
 		}
+	}
+	if dir, err := xdg.CacheDir("crashcart"); err != nil {
+		return found, err
+	} else if n, err := netboot.Clean(dir); err != nil {
+		return found, err
+	} else if n {
+		found = true
 	}
 	if rootside.Leftover() {
 		found = true

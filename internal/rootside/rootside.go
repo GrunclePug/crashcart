@@ -177,7 +177,8 @@ const (
 // user's side goes away, however it does, or on a signal: sudo sends one when
 // it is ended itself.
 func holdDropIn(channel io.ReadWriteCloser, server netip.AddrPort) error {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP,
+		syscall.SIGQUIT, syscall.SIGPIPE)
 	defer stop()
 	defer context.AfterFunc(ctx, func() { channel.Close() })()
 	defer removeDropIn()

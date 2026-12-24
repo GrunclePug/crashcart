@@ -87,17 +87,27 @@ func LinkLocal(m MAC) netip.Addr {
 // PingAllNodes pings every IPv6 machine on the cable. Even a machine that
 // won't answer the ping gives itself away by asking where to send its answer.
 func PingAllNodes(src MAC) []byte {
-	from := LinkLocal(src).As16()
-	to := [16]byte{0xff, 0x02, 15: 1}
-	icmp := []byte{128, 0, 0, 0, 0xcc, 0xcc, 0, 1} // echo request, ID, sequence number
+	echo := []byte{128, 0, 0, 0, 0xcc, 0xcc, 0, 1} // echo request, ID, sequence number
+	return multicastICMPv6(src, LinkLocal(src), 1, echo)
+}
 
+// RouterSolicit asks the IPv6 routers on the cable to announce themselves. They
+// answer to everyone, as it has no source address.
+func RouterSolicit(src MAC) []byte {
+	return multicastICMPv6(src, netip.IPv6Unspecified(), 2, []byte{133, 0, 0, 0, 0, 0, 0, 0})
+}
+
+// multicastICMPv6 builds a message to ff02::group on this cable.
+func multicastICMPv6(src MAC, source netip.Addr, group byte, icmp []byte) []byte {
+	from := source.As16()
+	to := [16]byte{0xff, 0x02, 15: group}
 	pseudo := append(append([]byte{}, from[:]...), to[:]...)
 	pseudo = append(pseudo, 0, 0, 0, byte(len(icmp)), 0, 0, 0, ProtoICMPv6)
 	binary.BigEndian.PutUint16(icmp[2:], checksum(append(pseudo, icmp...)))
 
 	ip := []byte{0x60, 0, 0, 0, 0, byte(len(icmp)), ProtoICMPv6, 255}
 	ip = append(append(append(ip, from[:]...), to[:]...), icmp...)
-	return ethernet(MAC{0x33, 0x33, 0, 0, 0, 1}, src, TypeIPv6, ip)
+	return ethernet(MAC{0x33, 0x33, 0, 0, 0, group}, src, TypeIPv6, ip)
 }
 
 // checksum is the internet checksum (RFC 1071).

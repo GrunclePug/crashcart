@@ -17,9 +17,11 @@ import (
 
 	"github.com/grunclepug/crashcart/internal/frame"
 	ft "github.com/grunclepug/crashcart/internal/frametest"
+	"github.com/grunclepug/crashcart/internal/netboot"
 	"github.com/grunclepug/crashcart/internal/packet"
 	"github.com/grunclepug/crashcart/internal/port"
 	"github.com/grunclepug/crashcart/internal/route"
+	"github.com/grunclepug/crashcart/internal/serve"
 	"github.com/grunclepug/crashcart/internal/where"
 )
 
@@ -137,9 +139,35 @@ func TestClients(t *testing.T) {
 	c.packet(fixed)
 	c.packet(receive(t, false, ft.ARP(false, frame.Broadcast, ft.Machine, "10.42.0.77", "10.42.0.1")))
 	want := "10.42.0.77       02:00:00:00:00:53 (private address), web1\n" +
-		"02:00:00:00:00:52 (private address) has the fixed address 192.0.2.5, so it won't ask for one here. 'crashcart find' reaches it.\n"
+		"02:00:00:00:00:52 (private address) uses the address 192.0.2.5, which isn't from here. If it doesn't ask for a new one, 'crashcart find' reaches it.\n"
 	if b.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", b.String(), want)
+	}
+}
+
+// TestNewLink reports a machine that gets the same address again after a link
+// loss, and stops saying that it is waited for.
+func TestNewLink(t *testing.T) {
+	var b bytes.Buffer
+	u := &ui{out: &b, live: true}
+	c := newClients(u, netip.MustParsePrefix("10.42.0.1/24"))
+	s := serving(u, port.Port{Name: "lo"}, nil, netip.MustParsePrefix("10.42.0.1/24"), c, nil)
+	ack := ft.Offer(1, ft.Machine)
+	ack = bytes.Replace(ack, []byte{53, 1, frame.DHCPOffer}, []byte{53, 1, frame.DHCPAck}, 1)
+	ack = bytes.Replace(ack, []byte{192, 0, 2, 77}, []byte{10, 42, 0, 77}, 1)
+	for range 2 {
+		s.State(serve.Serving)
+		if u.status == "" {
+			t.Error("no status while waiting")
+		}
+		s.Packet(receive(t, true, ack))
+		if u.status != "" {
+			t.Errorf("status %q", u.status)
+		}
+		s.State(serve.Lost)
+	}
+	if n := strings.Count(b.String(), "10.42.0.77 "); n != 2 {
+		t.Errorf("%d reports in %q", n, b.String())
 	}
 }
 
@@ -155,7 +183,16 @@ func TestStages(t *testing.T) {
 	s.packet(firmware(0, ft.Option{Code: 175, Value: []byte{1}})) // iPXE itself
 	s.packet(receive(t, false, ft.Asks()))
 	s.packet(firmware(11))
-	got := strings.Split(strings.TrimSpace(b.String()), "\n")
+	s.u.live = true
+	s.report(netboot.Stage{Done: 5, Total: 10})
+	if !strings.Contains(s.u.status, "50% of") {
+		t.Errorf("status %q", s.u.status)
+	}
+	s.report(netboot.Stage{Done: 10, Total: 10})
+	if s.u.live = false; s.u.status != "" {
+		t.Errorf("status %q", s.u.status)
+	}
+	got := strings.Split(strings.TrimSpace(strings.SplitN(b.String(), "\x1b", 2)[0]), "\n")
 	if len(got) != 2 || !strings.HasSuffix(got[0], "from the network: UEFI.") || !strings.Contains(got[1], "unsupported firmware (type 11)") {
 		t.Errorf("got %q", got)
 	}
@@ -204,6 +241,7 @@ func TestCleanUp(t *testing.T) {
 *"connection show"*) echo "`+tt.profiles+`" ;;
 esac`)
 			e.PrependPATH()
+			t.Setenv("XDG_CACHE_HOME", t.TempDir())
 			file := filepath.Join(t.TempDir(), "session.json")
 			if err := os.WriteFile(file, []byte(`{"iface":"lo","connection":"3333"}`), 0o600); err != nil {
 				t.Fatal(err)

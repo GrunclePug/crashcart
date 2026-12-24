@@ -111,6 +111,21 @@ exec `+bsdtar+` "$@"`)
 	}
 }
 
+func TestClean(t *testing.T) {
+	dir := t.TempDir()
+	if found, err := Clean(dir); found || err != nil {
+		t.Errorf("empty: %v, %v", found, err)
+	}
+	kept := filepath.Join(dir, "iso", "archlinux-2026.12.01-x86_64", kernelFile)
+	fresh, given := filepath.Join(dir, "iso", ".new-1", "x"), filepath.Join(dir, "given-1", "x")
+	for _, f := range []string{kept, fresh, given} {
+		write(t, f, "")
+	}
+	if found, err := Clean(dir); !found || err != nil || !exists(kept) || exists(filepath.Dir(fresh)) || exists(filepath.Dir(given)) {
+		t.Errorf("got %v, %v", found, err)
+	}
+}
+
 func TestISOOffline(t *testing.T) {
 	gone := httptest.NewServer(nil)
 	gone.Close()
@@ -251,8 +266,12 @@ func TestArcus(t *testing.T) {
 		t.Errorf("offline: %s, %v, said %q", dir, err, *said)
 	}
 	up, tag, assets["arcus"] = true, "v0.11.0", "something else"
+	if dir, err = get(); err != nil || filepath.Base(dir) != "0.10.0" || !strings.Contains((*said)[len(*said)-1], "checksum") {
+		t.Errorf("wrong checksum: %s, %v, said %q", dir, err, *said)
+	}
+	f.Dir = t.TempDir()
 	if _, err = get(); err == nil || !strings.Contains(err.Error(), "checksum") {
-		t.Errorf("wrong checksum: %v", err)
+		t.Errorf("wrong checksum, nothing cached: %v", err)
 	}
 }
 
@@ -266,10 +285,13 @@ func TestHandler(t *testing.T) {
 		write(t, filepath.Join(arcus, f), "content of "+f)
 	}
 	var stages []string
+	var last Stage
 	base := netip.MustParseAddrPort("10.42.0.1:40000")
 	h, err := Handler(iso, arcus, base, func(s Stage) {
 		if s.What != "" {
 			stages = append(stages, s.What)
+		} else if s.Total > 0 {
+			last = s
 		}
 	})
 	if err != nil {
@@ -288,6 +310,9 @@ func TestHandler(t *testing.T) {
 		if code, body := get("GET", "/"+f, ""); code != 200 || body != "content of "+f {
 			t.Errorf("%s: %d %q", f, code, body)
 		}
+	}
+	if last.Total == 0 || last.Done != last.Total {
+		t.Errorf("the last progress is %+v", last)
 	}
 	if code, body := get("GET", "/"+rootFile, "bytes=0-0"); code != 206 || body != "c" {
 		t.Errorf("one byte: %d %q", code, body)
