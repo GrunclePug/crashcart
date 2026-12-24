@@ -95,6 +95,18 @@ func (t Table) Overlaps(p netip.Prefix, dev string) (Route, bool) {
 	return Route{}, false
 }
 
+// Over reports whether the most specific route to a, not counting default
+// routes, is over dev.
+func (t Table) Over(a netip.Addr, dev string) bool {
+	best := Route{Dst: netip.PrefixFrom(a, catchAll)}
+	for _, r := range t {
+		if r.Dst.Contains(a) && r.Dst.Bits() > best.Dst.Bits() {
+			best = r
+		}
+	}
+	return best.Dev == dev
+}
+
 // Internet returns the interface of a default route that isn't dev.
 func (t Table) Internet(dev string) (string, bool) {
 	for _, r := range t {
@@ -195,6 +207,13 @@ func Near(device netip.Addr) []netip.Addr {
 			if c := netip.AddrFrom4(a); h != host && !slices.Contains(out, c) {
 				out = append(out, c)
 			}
+		}
+	}
+	if out == nil { // .0 or .255, so the subnet is larger than that
+		for h := 1; h < 255; h++ {
+			a := d
+			a[3] = byte(h)
+			out = append(out, netip.AddrFrom4(a))
 		}
 	}
 	slices.SortStableFunc(out, func(a, b netip.Addr) int { return cmp.Compare(gatewayLike(a), gatewayLike(b)) })

@@ -19,17 +19,29 @@ func stub(t *testing.T, device, profiles string) *teststub.Env {
 	e.WriteLogged("nmcli", `case "$*" in
 *"device show"*) cat "`+e.StateDir+`/device" ;;
 *"connection show"*) cat "`+e.StateDir+`/profiles" ;;
+*"connection add"*) echo "Connection 'crashcart' (99999999-0000-0000-0000-000000000009) successfully added." ;;
 esac`)
 	e.PrependPATH()
 	return e
 }
 
 const (
-	ours   = "11111111-0000-0000-0000-000000000001:crashcart:/run/NetworkManager/system-connections/crashcart.nmconnection\n"
-	others = `22222222-0000-0000-0000-000000000002:Home:/etc/NetworkManager/system-connections/Home.nmconnection
-33333333-0000-0000-0000-000000000003:crashcart:/etc/NetworkManager/system-connections/crashcart.nmconnection
-44444444-0000-0000-0000-000000000004:my:crashcart:/run/NetworkManager/system-connections/x.nmconnection
-55555555-0000-0000-0000-000000000005:crashcart 2:/run/NetworkManager/system-connections/y.nmconnection
+	ours = `UUID:11111111-0000-0000-0000-000000000001
+NAME:crashcart
+FILENAME:/run/NetworkManager/system-connections/crashcart.nmconnection
+`
+	others = `UUID:22222222-0000-0000-0000-000000000002
+NAME:Home
+FILENAME:/etc/NetworkManager/system-connections/Home.nmconnection
+UUID:33333333-0000-0000-0000-000000000003
+NAME:crashcart
+FILENAME:/etc/NetworkManager/system-connections/crashcart.nmconnection
+UUID:44444444-0000-0000-0000-000000000004
+NAME:my:crashcart
+FILENAME:/run/NetworkManager/system-connections/x.nmconnection
+UUID:55555555-0000-0000-0000-000000000005
+NAME:crashcart:/run/NetworkManager/system-connections/z
+FILENAME:/run/NetworkManager/system-connections/y.nmconnection
 `
 )
 
@@ -93,7 +105,7 @@ func TestProfiles(t *testing.T) {
 			}
 			calls := e.CallsFor("nmcli")
 			if len(calls) != 4 || !strings.Contains(calls[1], "delete") || calls[2] != add+tt.want ||
-				calls[3] != "nmcli --wait 20 connection up id crashcart ifname eth0" {
+				calls[3] != "nmcli --wait 20 connection up uuid 99999999-0000-0000-0000-000000000009 ifname eth0" {
 				t.Errorf("calls: %q", calls)
 			}
 		})

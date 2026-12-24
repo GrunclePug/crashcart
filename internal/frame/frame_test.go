@@ -42,6 +42,9 @@ func TestNeighbor(t *testing.T) {
 			with(func(n *frame.Neighbor) { n.HasRoles, n.Bridge = true, true })},
 		{"lldp host", ft.LLDP(ft.LLDPOptions{Roles: true, Enabled: 1 << 7}),
 			with(func(n *frame.Neighbor) { n.HasRoles = true })},
+		{"lldp switch that enabled nothing", ft.LLDP(ft.LLDPOptions{Roles: true}), base},
+		{"lldp provider bridge", ft.LLDP(ft.LLDPOptions{Roles: true, Enabled: 1 << 9}),
+			with(func(n *frame.Neighbor) { n.HasRoles, n.Bridge = true, true })},
 		{"cdp switch", ft.CDP(0x28, 30), frame.Neighbor{
 			Protocol: "CDP", MAC: ft.Switch, Name: "sw-cdp", Port: "GigabitEthernet1/0/7", Description: "Test C1000",
 			VLAN: 30, Address: netip.MustParseAddr("192.0.2.10"), HasRoles: true, Bridge: true,

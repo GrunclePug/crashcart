@@ -14,11 +14,11 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    container: archlinux:latest # for its keyring and bsdtar
     steps:
+      - run: pacman -Syu --noconfirm --needed git go make libarchive gnupg diffutils
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - run: make lint
       - run: make test
       - run: make vuln

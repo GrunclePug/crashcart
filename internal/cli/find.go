@@ -141,7 +141,7 @@ func join(ctx context.Context, u *ui, p port.Port, conn *packet.Conn, d find.Dev
 	switch {
 	case d.Bits >= 8 && d.Bits <= 30:
 		bits = d.Bits
-	case d.Addr.IsLinkLocalUnicast():
+	case d.Addr.IsLinkLocalUnicast(), d.Addr.As4()[3] == 0, d.Addr.As4()[3] == 255:
 		bits = 16
 	}
 	subnet := netip.PrefixFrom(d.Addr, bits).Masked()
@@ -199,7 +199,9 @@ func vitals(routes route.Table, dev string) map[netip.Addr]string {
 	for _, file := range []string{"/etc/resolv.conf", "/run/NetworkManager/no-stub-resolv.conf"} {
 		b, _ := os.ReadFile(file)
 		for _, a := range nameservers(string(b)) {
-			out[a] = "this laptop's DNS server"
+			if !routes.Over(a, dev) { // or it is what the cable leads to
+				out[a] = "this laptop's DNS server"
+			}
 		}
 	}
 	for _, r := range routes {

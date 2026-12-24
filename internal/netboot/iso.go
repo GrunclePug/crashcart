@@ -357,12 +357,13 @@ func extract(ctx context.Context, iso, dir string) error {
 		}
 		var stderr bytes.Buffer
 		cmd := exec.CommandContext(ctx, "bsdtar", "-x", "-O", "-f", iso, name)
+		cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 		cmd.Stdout, cmd.Stderr = out, &stderr
 		err = errors.Join(cmd.Run(), out.Close())
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err != nil && name == rootSigFile { // an image not built for network boot
+		if err != nil && name == rootSigFile && strings.Contains(stderr.String(), "Not found in archive") { // not built for network boot
 			return os.Remove(path)
 		}
 		if err != nil {

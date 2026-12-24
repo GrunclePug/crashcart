@@ -15,6 +15,8 @@ import (
 	"testing"
 
 	"github.com/grunclepug/rig/selfupdate"
+
+	"github.com/grunclepug/rig/teststub"
 )
 
 func write(t *testing.T, path, content string) {
@@ -85,6 +87,27 @@ func TestGivenISO(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(filepath.Join(f.Dir, "given-*")); len(left) != 0 {
 		t.Errorf("left behind: %v", left)
+	}
+}
+
+// TestUnreadableSignature doesn't take a signature it can't read for a missing
+// one.
+func TestUnreadableSignature(t *testing.T) {
+	f, _ := fetcher(t, "")
+	iso := filepath.Join(t.TempDir(), "my.iso")
+	makeISO(t, iso, kernelFile, initramfsFile, rootFile)
+	bsdtar, err := exec.LookPath("bsdtar")
+	if err != nil {
+		t.Skip(err)
+	}
+	e := teststub.New(t)
+	e.WriteLogged("bsdtar", `case "$*" in
+*`+rootSigFile+`*) echo "bsdtar: Truncated input file" >&2; exit 1 ;;
+esac
+exec `+bsdtar+` "$@"`)
+	e.PrependPATH()
+	if _, _, err := f.GivenISO(context.Background(), iso); err == nil || !strings.Contains(err.Error(), "Truncated") {
+		t.Errorf("got %v", err)
 	}
 }
 

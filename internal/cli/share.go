@@ -51,7 +51,7 @@ func share(ctx context.Context, u *ui, iface string, _ []string) (err error) {
 
 	seen := newClients(u, address)
 	return serving(u, p, conn, address, seen.packet, func(ctx context.Context) error {
-		if err := nm.Shared(ctx, p.Name, address); err != nil {
+		if err := shareWith(ctx, p, address); err != nil {
 			return err
 		}
 		return waitForServer(ctx, address.Addr(), dnsPort)
@@ -77,6 +77,19 @@ func pickAddress(ctx context.Context, u *ui, p port.Port) (netip.Prefix, error) 
 		return netip.Prefix{}, err
 	}
 	return netip.PrefixFrom(subnet.Addr().Next(), subnet.Bits()), nil
+}
+
+// shareWith starts sharing, unless the subnet picked earlier has been taken
+// since, by a VPN for example.
+func shareWith(ctx context.Context, p port.Port, address netip.Prefix) error {
+	routes, err := route.Load(ctx)
+	if err != nil {
+		return err
+	}
+	if r, overlaps := routes.Overlaps(address.Masked(), p.Name); overlaps {
+		return fmt.Errorf("%s now leads to %s, which this used: start again to use another network", r.Dev, r.Dst)
+	}
+	return nm.Shared(ctx, p.Name, address)
 }
 
 // serving returns a session that tells the user what it does.
@@ -151,8 +164,13 @@ func waitForServer(ctx context.Context, address netip.Addr, number int) error {
 // addresses in hexadecimal and in memory order.
 func udpOpen(table string, address netip.Addr, number int) bool {
 	a := address.As4()
-	want := fmt.Sprintf(" %02X%02X%02X%02X:%04X ", a[3], a[2], a[1], a[0], number)
-	return strings.Contains(table, want)
+	want := fmt.Sprintf("%02X%02X%02X%02X:%04X", a[3], a[2], a[1], a[0], number)
+	for line := range strings.Lines(table) {
+		if f := strings.Fields(line); len(f) > 2 && f[1] == want {
+			return true
+		}
+	}
+	return false
 }
 
 // clients reports the machines that appear.

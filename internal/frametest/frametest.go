@@ -47,6 +47,7 @@ func text(first byte, s string) []byte { return append([]byte{first}, s...) }
 
 // LLDPOptions pick what an LLDP announcement contains.
 type LLDPOptions struct {
+	Bare     bool   // name the port by its MAC, and say nothing else by itself
 	Roles    bool   // send the capabilities TLV
 	Enabled  uint16 // the capabilities enabled: 1<<2 is a bridge
 	VLAN     uint16
@@ -57,9 +58,14 @@ type LLDPOptions struct {
 // LLDP builds an announcement from Switch for port "ge-0/0/7".
 func LLDP(o LLDPOptions) []byte {
 	b := tlv(1, append([]byte{4}, Switch[:]...)...)
-	b = append(b, tlv(2, text(5, "ge-0/0/7")...)...)
-	b = append(b, tlv(3, 0, 120)...)
-	b = append(b, tlv(4, []byte("desk 4")...)...)
+	if o.Bare {
+		b = append(b, tlv(2, append([]byte{3}, Switch[:]...)...)...)
+		b = append(b, tlv(3, 0, 120)...)
+	} else {
+		b = append(b, tlv(2, text(5, "ge-0/0/7")...)...)
+		b = append(b, tlv(3, 0, 120)...)
+		b = append(b, tlv(4, []byte("desk 4")...)...)
+	}
 	if o.Name != "" {
 		b = append(b, tlv(5, []byte(o.Name)...)...)
 		b = append(b, tlv(6, []byte("Test switch 1.0")...)...)
@@ -67,7 +73,9 @@ func LLDP(o LLDPOptions) []byte {
 	if o.Roles {
 		b = append(b, tlv(7, 0, 0x94, byte(o.Enabled>>8), byte(o.Enabled))...)
 	}
-	b = append(b, tlv(8, 5, 1, 192, 0, 2, 9, 2, 0, 0, 0, 7, 0)...)
+	if !o.Bare {
+		b = append(b, tlv(8, 5, 1, 192, 0, 2, 9, 2, 0, 0, 0, 7, 0)...)
+	}
 	if o.VLAN != 0 {
 		b = append(b, tlv(127, 0x00, 0x80, 0xc2, 1, byte(o.VLAN>>8), byte(o.VLAN))...)
 	}

@@ -207,7 +207,7 @@ func (s *Search) hear(f frame.Frame) bool {
 	case frame.TypeIPv4:
 		if d, ok := frame.FrameDHCP(f); ok {
 			if d.Reply {
-				if p, ok := d.Subnet(); ok && p.Contains(d.Server) {
+				if p, ok := d.Subnet(); ok && p.Contains(d.Server) && len(s.bits) < maxDevices {
 					s.bits[d.Server] = d.Bits
 				}
 				s.hint(d.Server)

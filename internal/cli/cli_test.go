@@ -18,6 +18,7 @@ import (
 	"github.com/grunclepug/crashcart/internal/frame"
 	ft "github.com/grunclepug/crashcart/internal/frametest"
 	"github.com/grunclepug/crashcart/internal/packet"
+	"github.com/grunclepug/crashcart/internal/port"
 	"github.com/grunclepug/crashcart/internal/route"
 	"github.com/grunclepug/crashcart/internal/where"
 )
@@ -98,6 +99,7 @@ func TestUDPOpen(t *testing.T) {
 	const table = `   sl  local_address rem_address   st tx_queue rx_queue
   100: 01002A0A:0035 00000000:0000 07 00000000:00000000
   101: 00000000:0043 00000000:0000 07 00000000:00000000
+  102: 03002A0A:0035 01002A0A:0045 01 00000000:00000000
 `
 	a := netip.MustParseAddr("10.42.0.1")
 	if !udpOpen(table, a, 53) || udpOpen(table, a, 69) || udpOpen(table, a.Next(), 53) {
@@ -192,8 +194,8 @@ func TestCleanUp(t *testing.T) {
 		name, profiles string
 		found, restore bool
 	}{
-		{"killed", "1111:crashcart:/run/NetworkManager/system-connections/crashcart.nmconnection", true, true},
-		{"rebooted since", "2222:Office:/etc/NetworkManager/system-connections/Office.nmconnection", false, false},
+		{"killed", "UUID:1111\nNAME:crashcart\nFILENAME:/run/NetworkManager/system-connections/crashcart.nmconnection", true, true},
+		{"rebooted since", "UUID:2222\nNAME:Office\nFILENAME:/etc/NetworkManager/system-connections/Office.nmconnection", false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			e := teststub.New(t)
@@ -217,6 +219,29 @@ esac`)
 				t.Error("the file is still there")
 			}
 		})
+	}
+}
+
+// TestShareWith refuses the subnet picked before if something else has it now.
+func TestShareWith(t *testing.T) {
+	address := netip.MustParsePrefix("10.42.0.1/24")
+	for routes, want := range map[string]string{
+		`[{"dst":"10.42.0.0/24","dev":"eth0"}]`: "",
+		`[{"dst":"10.42.0.0/16","dev":"tun0"}]`: "tun0 now leads to 10.42.0.0/16",
+	} {
+		e := teststub.New(t)
+		e.WriteExit("ip", 0, routes, "")
+		e.WriteLogged("nmcli", `case "$*" in
+*"connection add"*) echo "Connection 'crashcart' (99999999-0000-0000-0000-000000000009) successfully added." ;;
+esac`)
+		e.PrependPATH()
+		err := shareWith(t.Context(), port.Port{Name: "eth0"}, address)
+		if (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", routes, err)
+		}
+		if called := len(e.CallsFor("nmcli")) > 0; called != (want == "") {
+			t.Errorf("%s: calls %q", routes, e.CallsFor("nmcli"))
+		}
 	}
 }
 

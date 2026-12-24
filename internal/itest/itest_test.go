@@ -348,6 +348,22 @@ func TestFirstFrame(t *testing.T) {
 	}
 }
 
+// TestAnnouncedBefore has a switch announce itself between opening the socket
+// and the check. It may not do so again for half a minute.
+func TestAnnouncedBefore(t *testing.T) {
+	t.Parallel()
+	conn, p, distant, _ := cable(t)
+	if err := distant.Write(ft.LLDP(ft.LLDPOptions{Roles: true, Enabled: 1 << 2, Name: "sw1"})); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := session(conn, p)
+	_, wait := run(t, s)
+	var refusal *serve.Refusal
+	if err := wait(); !errors.As(err, &refusal) {
+		t.Errorf("ended with %v", err)
+	}
+}
+
 func TestStopWhileStarting(t *testing.T) {
 	t.Parallel()
 	conn, p, _, _ := cable(t)
@@ -402,27 +418,28 @@ func TestFilter(t *testing.T) {
 	datagram := func(from, to string) []byte {
 		return ft.UDP(p.MAC, ft.Machine, netip.MustParseAddrPort(from), netip.MustParseAddrPort(to), []byte("x"))
 	}
+	advert := ft.RouterAdvert()
+	copy(advert, p.MAC[:]) // to this laptop alone
+	overIPv6 := slices.Clone(advert)
+	overIPv6[20] = frame.ProtoUDP
 	keep := [][]byte{
 		ft.LLDP(ft.LLDPOptions{}), ft.BPDU(), ft.CDP(8, 1), ft.Asks(), ft.Offer(1, p.MAC),
 		ft.ARP(true, p.MAC, ft.Machine, "10.42.0.9", "10.42.0.1"),
 		datagram("10.42.0.9:2070", "10.42.0.1:69"), datagram("10.42.0.1:67", "10.42.0.9:68"),
-		datagram("192.168.1.4:999", "10.42.0.1:999"),
+		datagram("192.168.1.4:999", "10.42.0.1:999"), advert,
 	}
 	drop := [][]byte{
 		datagram("10.42.0.9:4000", "10.42.0.1:443"), datagram("10.42.0.9:66", "10.42.0.1:70"),
-		datagram("192.168.2.4:999", "10.42.0.1:999"), frame.PingAllNodes(ft.Machine)[:0],
+		datagram("192.168.2.4:999", "10.42.0.1:999"), overIPv6,
 	}
 	send := func() {
 		for i, b := range slices.Concat(keep, drop) {
-			if len(b) == 0 {
-				continue
-			}
 			if err := far.Write(b); err != nil {
 				t.Fatalf("frame %d: %v", i, err)
 			}
 		}
 	}
-	if got := collect(t, conn, send); len(got) != len(keep)+3 {
+	if got := collect(t, conn, send); len(got) != len(keep)+len(drop) {
 		t.Errorf("without the filter: %d frames", len(got))
 	}
 	if err := conn.FilterServing([]netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}); err != nil {
@@ -435,7 +452,7 @@ func TestFilter(t *testing.T) {
 	if err := conn.Unfilter(); err != nil {
 		t.Fatal(err)
 	}
-	if got := collect(t, conn, send); len(got) != len(keep)+3 {
+	if got := collect(t, conn, send); len(got) != len(keep)+len(drop) {
 		t.Errorf("after the filter: %d frames", len(got))
 	}
 }

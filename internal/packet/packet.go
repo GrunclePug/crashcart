@@ -192,7 +192,8 @@ const maxFilterNets = 32
 
 // servingFilter lets through what the guard and the display need while a
 // machine is served, and drops the traffic being shared, which could be a
-// gigabit per second: IP unicast, except DHCP, TFTP and anything from nets.
+// gigabit per second: IP unicast, except DHCP, TFTP, ICMPv6 and anything from
+// nets.
 func servingFilter(nets []netip.Prefix) []syscall.SockFilter {
 	const accept, drop = 1 << 16, 0
 	p := []syscall.SockFilter{
@@ -200,7 +201,10 @@ func servingFilter(nets []netip.Prefix) []syscall.SockFilter {
 		{Code: ifBits, K: 1, Jf: 1}, // broadcast and multicast
 		{Code: ret, K: accept},
 		{Code: loadHalf, K: 12},
-		{Code: ifEqual, K: frame.TypeIPv6, Jf: 1},
+		{Code: ifEqual, K: frame.TypeIPv6, Jf: 4},
+		{Code: loadByte, K: 20}, // the next header
+		{Code: ifEqual, K: frame.ProtoICMPv6, Jf: 1},
+		{Code: ret, K: accept},
 		{Code: ret, K: drop},
 		{Code: ifEqual, K: frame.TypeIPv4, Jt: 1},
 		{Code: ret, K: accept},

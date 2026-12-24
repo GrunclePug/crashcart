@@ -161,6 +161,9 @@ func laptop(t *testing.T, cableEnd []string, profile, packages string) *machine 
 		settled = "3"
 	}
 	// A disk for the user's cache, which has to hold the ISO's files.
+	if err := os.MkdirAll(cache(t), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	disk, err := os.CreateTemp(cache(t), "disk-")
 	if err != nil {
 		t.Fatal(err)

@@ -13,7 +13,6 @@ import (
 
 	"github.com/grunclepug/crashcart/internal/frame"
 	"github.com/grunclepug/crashcart/internal/netboot"
-	"github.com/grunclepug/crashcart/internal/nm"
 	"github.com/grunclepug/crashcart/internal/packet"
 	"github.com/grunclepug/crashcart/internal/port"
 	"github.com/grunclepug/crashcart/internal/rootside"
@@ -92,7 +91,7 @@ func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
 		if err := root.Write(); err != nil {
 			return err
 		}
-		err := nm.Shared(ctx, p.Name, address)
+		err := shareWith(ctx, p, address)
 		if err == nil {
 			err = waitForServer(ctx, address.Addr(), tftpPort)
 		}

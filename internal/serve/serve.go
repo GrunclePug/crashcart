@@ -67,10 +67,8 @@ var errLost = errors.New("the link was lost")
 // Run serves until ctx ends or the cable turns out to lead to a real network,
 // which is a *Refusal. Nothing is served anymore when it returns.
 func (s *Session) Run(ctx context.Context) error {
-	// Frames from before, maybe from another cable, say nothing about this one.
-	if err := s.Conn.Drain(); err != nil {
-		return fmt.Errorf("check the cable: %w", err)
-	}
+	// This starts with the frames that came in since the socket was opened: a
+	// switch may have announced itself then.
 	events, stop := s.Conn.Frames()
 	defer stop()
 	for {

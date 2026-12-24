@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -96,26 +97,42 @@ func up(ctx context.Context, iface string, settings ...string) error {
 		"connection.autoconnect", "no",
 		// Changing the port's MAC would drop its link.
 		"ethernet.cloned-mac-address", "preserve"}, settings...)
-	if _, err := run(ctx, args...); err != nil {
+	out, err := run(ctx, args...)
+	if err != nil {
 		return err
 	}
-	_, err := run(ctx, "--wait", "20", "connection", "up", "id", Profile, "ifname", iface)
+	// By UUID, as a saved profile may have the same name.
+	uuid := added.FindStringSubmatch(out)
+	if uuid == nil {
+		return fmt.Errorf("nmcli: unexpected answer to adding a profile: %q", out)
+	}
+	_, err = run(ctx, "--wait", "20", "connection", "up", "uuid", uuid[1], "ifname", iface)
 	return err
 }
+
+// added matches nmcli's answer to 'connection add'.
+var added = regexp.MustCompile(`\(([0-9a-f-]{36})\) successfully added`)
 
 // Remove deletes crashcart's profile, which also takes it off the port, and
 // reports whether there was one. A saved profile of the same name isn't
 // crashcart's and stays.
 func Remove(ctx context.Context) (bool, error) {
-	out, err := run(ctx, "-t", "-e", "no", "-f", "UUID,NAME,FILENAME", "connection", "show")
+	out, err := run(ctx, "-t", "-e", "no", "-m", "multiline", "-f", "UUID,NAME,FILENAME", "connection", "show")
 	if err != nil {
 		return false, err
 	}
 	var errs []error
 	removed := false
+	var uuid, name string
 	for line := range strings.Lines(out) {
-		uuid, rest, _ := strings.Cut(strings.TrimSuffix(line, "\n"), ":")
-		if !strings.HasPrefix(rest, Profile+":"+runtimeDir) {
+		field, value, _ := strings.Cut(strings.TrimSuffix(line, "\n"), ":")
+		switch field {
+		case "UUID":
+			uuid = value
+		case "NAME":
+			name = value
+		}
+		if field != "FILENAME" || name != Profile || !strings.HasPrefix(value, runtimeDir) {
 			continue
 		}
 		if _, err := run(ctx, "connection", "delete", "uuid", uuid); err != nil {

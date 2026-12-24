@@ -42,7 +42,8 @@ func ParseNeighbor(f Frame) (Neighbor, bool) {
 		n, ok = parseCDP(f.Payload[8:])
 	}
 	n.MAC = f.Src
-	n.Card = !n.HasRoles && n.Name == n.MAC.String() && n.Port == n.Name
+	mac := n.MAC.String()
+	n.Card = n == Neighbor{Protocol: "LLDP", MAC: n.MAC, Name: mac, Port: mac}
 	return n, ok
 }
 
@@ -93,8 +94,8 @@ func parseLLDP(b []byte) (Neighbor, bool) {
 		case 7:
 			if length >= 4 {
 				enabled := binary.BigEndian.Uint16(v[2:4])
-				n.HasRoles = true
-				n.Bridge = enabled&(1<<2|1<<5) != 0 // bridge, telephone
+				n.HasRoles = enabled != 0
+				n.Bridge = enabled&(1<<2|1<<5|1<<8|1<<9|1<<10) != 0 // bridge, telephone, VLAN bridges, relay
 			}
 		case 8:
 			if length >= 2 && int(v[0]) >= 1 && int(v[0]) < length {
@@ -179,7 +180,7 @@ func parseCDP(b []byte) (Neighbor, bool) {
 			n.Port = text(v)
 		case 0x0004:
 			if len(v) >= 4 {
-				n.HasRoles = true
+				n.HasRoles = binary.BigEndian.Uint32(v) != 0
 				n.Bridge = binary.BigEndian.Uint32(v)&(0x02|0x04|0x08|0x80|0x400) != 0 // bridges, switch, phone, its relay
 			}
 		case 0x0006:

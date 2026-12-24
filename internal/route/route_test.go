@@ -80,6 +80,17 @@ func TestOverlaps(t *testing.T) {
 	}
 }
 
+func TestOver(t *testing.T) {
+	routes := table(t, sample)
+	for a, want := range map[string]string{"10.42.3.53": "eth0", "10.9.9.9": "tun0", "192.168.1.1": "wlan0", "192.0.2.53": ""} {
+		for _, dev := range []string{"eth0", "tun0", "wlan0"} {
+			if got := routes.Over(netip.MustParseAddr(a), dev); got != (dev == want) {
+				t.Errorf("%s over %s: %v", a, dev, got)
+			}
+		}
+	}
+}
+
 func TestParseNeighbors(t *testing.T) {
 	out := `[{"dst":"192.168.1.1","dev":"wlan0","lladdr":"02:00:00:00:00:0a","state":["REACHABLE"]},
 {"dst":"192.168.1.1","dev":"eth0","lladdr":"02:00:00:00:00:0b","state":["STALE"]},
@@ -107,9 +118,15 @@ func TestNear(t *testing.T) {
 		"192.168.1.20":  "192.168.1.17",  // first of a /30, so the /29 around it
 		"192.168.1.254": "192.168.1.253", //
 		"10.0.0.128":    "10.0.0.2",      // only a /24 has it in the middle
+		"10.0.1.0":      "10.0.1.2",      // in a /23 or larger
+		"10.0.0.255":    "10.0.0.2",
 	} {
 		got := Near(netip.MustParseAddr(device))
-		if len(got) != 253 || got[0].String() != want {
+		n := 253
+		if last := netip.MustParseAddr(device).As4()[3]; last == 0 || last == 255 {
+			n = 254
+		}
+		if len(got) != n || got[0].String() != want {
 			t.Errorf("%s: %d addresses, first %v, want %s", device, len(got), got[0], want)
 		}
 		if slices.Contains(got, netip.MustParseAddr(device)) {
