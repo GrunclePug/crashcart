@@ -3,6 +3,7 @@
 package route
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -177,7 +178,7 @@ func parseNeighbors(out []byte, gateways []netip.Addr, dev string) ([]frame.MAC,
 // Near returns addresses for the laptop next to a device's, best first. The
 // device's netmask is unknown, so they come from the smallest subnet around it
 // that has room: they are then in its subnet whatever the mask is. The search
-// ends at /24.
+// ends at /24. .1 and .254 come last: the device may use one as its gateway.
 func Near(device netip.Addr) []netip.Addr {
 	d := device.As4()
 	var out []netip.Addr
@@ -196,7 +197,15 @@ func Near(device netip.Addr) []netip.Addr {
 			}
 		}
 	}
+	slices.SortStableFunc(out, func(a, b netip.Addr) int { return cmp.Compare(gatewayLike(a), gatewayLike(b)) })
 	return out
+}
+
+func gatewayLike(a netip.Addr) int {
+	if last := a.As4()[3]; last == 1 || last == 254 {
+		return 1
+	}
+	return 0
 }
 
 // private are the ranges that networks number themselves from.

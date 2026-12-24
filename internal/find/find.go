@@ -41,6 +41,9 @@ type Search struct {
 	// AsksDHCP is called once for each machine that asks for an address over
 	// DHCP, so has none yet.
 	AsksDHCP func(m frame.MAC, hostname string)
+	// Tagged is called once for each machine heard on a tagged VLAN, where the
+	// laptop can't reach it.
+	Tagged func(m frame.MAC, vlan int)
 	// Progress says what is being tried, about every second.
 	Progress func(string)
 	Up       func() (bool, error)
@@ -48,6 +51,7 @@ type Search struct {
 	devices map[frame.MAC]*Device
 	order   []frame.MAC
 	asked   map[frame.MAC]bool
+	tagged  map[frame.MAC]bool
 	bits    map[netip.Addr]int
 	hints   []netip.Addr
 	hinted  map[netip.Addr]bool
@@ -58,7 +62,7 @@ type Search struct {
 // result may still hold devices with only an IPv6 address. onlyLink is called
 // once, after the likeliest addresses were tried, if that is how it looks.
 func (s *Search) Run(ctx context.Context, onlyLink func(Device)) ([]Device, error) {
-	s.devices, s.asked = map[frame.MAC]*Device{}, map[frame.MAC]bool{}
+	s.devices, s.asked, s.tagged = map[frame.MAC]*Device{}, map[frame.MAC]bool{}, map[frame.MAC]bool{}
 	s.bits, s.hinted = map[netip.Addr]int{}, map[netip.Addr]bool{}
 	if err := s.Conn.Drain(); err != nil {
 		return nil, err
@@ -130,8 +134,12 @@ func (s *Search) Run(ctx context.Context, onlyLink func(Device)) ([]Device, erro
 					}
 					a, label = c.Addr, c.Label
 				}
-				// A full send queue loses a question, not the search.
-				if err := s.Conn.Write(frame.ARPProbe(s.Own, a)); err != nil && !errors.Is(err, syscall.ENOBUFS) {
+				err := s.Conn.Write(frame.ARPProbe(s.Own, a))
+				if errors.Is(err, syscall.ENOBUFS) { // the send queue is full
+					s.hints = append(s.hints, a)
+					break
+				}
+				if err != nil {
 					return nil, err
 				}
 			}
@@ -158,7 +166,7 @@ func (s *Search) device(m frame.MAC) *Device {
 }
 
 func (s *Search) hint(a netip.Addr) {
-	if a.Is4() && a.IsGlobalUnicast() && !s.hinted[a] && len(s.hinted) < 1024 {
+	if a.Is4() && (a.IsGlobalUnicast() || a.IsLinkLocalUnicast()) && !s.hinted[a] && len(s.hinted) < 1024 {
 		s.hinted[a] = true
 		s.hints = append(s.hints, a)
 	}
@@ -172,6 +180,13 @@ const maxDevices = 256
 // device, so it is just worth asking for.
 func (s *Search) hear(f frame.Frame) bool {
 	if len(s.devices) >= maxDevices {
+		return false
+	}
+	if f.VLAN != 0 {
+		if !s.tagged[f.Src] && len(s.tagged) < maxDevices {
+			s.tagged[f.Src] = true
+			s.Tagged(f.Src, f.VLAN)
+		}
 		return false
 	}
 	if n, ok := frame.ParseNeighbor(f); ok {
@@ -308,6 +323,7 @@ func Candidates() iter.Seq[Candidate] {
 			{true, "169.254.0.0/16", nil},
 			{true, "172.16.0.0/12", []byte{1, 254}},
 			{true, "10.0.0.0/8", []byte{1, 254}},
+			{true, "192.168.0.0/16", nil}, // again, as a frame can get lost
 			{true, "172.16.0.0/12", nil},
 			{true, "10.0.0.0/8", nil},
 		} {

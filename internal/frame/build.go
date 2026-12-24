@@ -54,6 +54,18 @@ func Discover(src MAC, xid uint32) []byte {
 	return ethernet(Broadcast, src, TypeIPv4, append(ip, udp...))
 }
 
+// Hold tells iPXE on dst that its link isn't ready yet, or that it is. While it
+// isn't, iPXE asks for an address every second for minutes, instead of giving
+// up after 15 seconds. The frames are the first question and the last answer
+// of a login on a switch port (802.1X), which iPXE takes in that way.
+func Hold(dst, src MAC, ready bool) []byte {
+	eap := []byte{1, 1, 0, 5, 1} // request 1, identity
+	if ready {
+		eap = []byte{3, 1, 0, 4} // success
+	}
+	return ethernet(dst, src, TypeEAP, append([]byte{2, 0, 0, byte(len(eap))}, eap...))
+}
+
 // Announce is an LLDP frame with nothing in it but src and a class for simple
 // endpoints (LLDP-MED). Many switches answer a new neighbour of that kind with
 // their own announcement at once, instead of within 30 seconds. They forget it

@@ -156,17 +156,14 @@ func (l *log) wait(t *testing.T, want string) {
 	}
 }
 
-const (
-	window  = 1500 * time.Millisecond
-	recheck = 700 * time.Millisecond
-)
+const window = 1500 * time.Millisecond
 
 func session(conn *packet.Conn, p port.Port) (*serve.Session, *log) {
 	l := &log{each: make(chan string, 100)}
 	names := map[serve.State]string{serve.Waiting: "waiting", serve.Checking: "checking", serve.Starting: "starting",
 		serve.Serving: "serving", serve.Lost: "lost"}
 	return &serve.Session{
-		Conn: conn, Own: p.MAC, Window: window, Recheck: recheck, Link: p.Link,
+		Conn: conn, Own: p.MAC, Window: window, Link: p.Link,
 		Guard: func(context.Context) (guard.Guard, error) {
 			return guard.Guard{
 				Subnets:  []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")},
@@ -290,7 +287,6 @@ func TestSignWhileServing(t *testing.T) {
 func TestLinkLost(t *testing.T) {
 	t.Parallel()
 	conn, p, _, far := cable(t)
-	sh(t, "echo 1 > /proc/sys/net/ipv6/conf/"+far+"/disable_ipv6") // silent, so never a known machine
 	s, l := session(conn, p)
 	stop, wait := run(t, s)
 	l.wait(t, "serving")
@@ -314,39 +310,6 @@ func TestLinkLost(t *testing.T) {
 	l.wait(t, "down")
 	l.wait(t, "checking")
 
-	stop()
-	wait()
-}
-
-// TestKnownMachine loses the link to a machine that was served, which is
-// checked for a shorter time, and then hears another one too.
-func TestKnownMachine(t *testing.T) {
-	t.Parallel()
-	conn, p, distant, far := cable(t)
-	sh(t, "echo 1 > /proc/sys/net/ipv6/conf/"+far+"/disable_ipv6")
-	s, l := session(conn, p)
-	stop, wait := run(t, s)
-	l.wait(t, "serving")
-	repeat(t, distant, ft.ARP(false, frame.Broadcast, ft.Machine, "10.42.0.9", "10.42.0.1"))
-	time.Sleep(400 * time.Millisecond)
-
-	relink := func(whileDown func()) time.Duration {
-		sh(t, "ip link set "+far+" down")
-		l.wait(t, "waiting")
-		whileDown()
-		sh(t, "ip link set "+far+" up")
-		up := time.Now()
-		l.wait(t, "serving")
-		return time.Since(up)
-	}
-	if d := relink(func() {}); d < recheck-100*time.Millisecond || d > window-200*time.Millisecond {
-		t.Errorf("a known machine was checked for %v", d)
-	}
-	if d := relink(func() {
-		repeat(t, distant, ft.ARP(false, frame.Broadcast, ft.Server, "10.42.0.8", "10.42.0.1"))
-	}); d < window {
-		t.Errorf("a known machine and another one were checked for %v", d)
-	}
 	stop()
 	wait()
 }
@@ -533,7 +496,7 @@ func search(t *testing.T, conn *packet.Conn, p port.Port, limit time.Duration) (
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
-	s := &find.Search{Conn: conn, Own: p.MAC, Up: alwaysUp, AsksDHCP: func(frame.MAC, string) {}, Progress: func(string) {}}
+	s := &find.Search{Conn: conn, Own: p.MAC, Up: alwaysUp, AsksDHCP: func(frame.MAC, string) {}, Tagged: func(frame.MAC, int) {}, Progress: func(string) {}}
 	return s.Run(ctx, nil)
 }
 
@@ -589,7 +552,7 @@ func TestFindLinkLocal(t *testing.T) {
 	conn, p := device(t, "echo 0 > /proc/sys/net/ipv6/conf/$DEV/disable_ipv6; ip link set $DEV up")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	s := &find.Search{Conn: conn, Own: p.MAC, Up: alwaysUp, AsksDHCP: func(frame.MAC, string) {}, Progress: func(string) {}}
+	s := &find.Search{Conn: conn, Own: p.MAC, Up: alwaysUp, AsksDHCP: func(frame.MAC, string) {}, Tagged: func(frame.MAC, int) {}, Progress: func(string) {}}
 	var link find.Device
 	s.Run(ctx, func(d find.Device) { link = d; cancel() })
 	if !link.Link.IsLinkLocalUnicast() || link.Addr.IsValid() {

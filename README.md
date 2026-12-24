@@ -73,13 +73,15 @@ Two DHCP servers on one network break it for everyone. So `share` and `boot` fir
 
 A machine with an LLDP service of its own can look like a switch, if it has a network bridge for virtual machines or containers. End that service on it first.
 
-They keep checking while they run, and stop when one of these turns up. When the link drops they stop at once, and check again when it is back: for four seconds if only the machine they just served is heard on it, as when that machine restarts, and for eight otherwise. If the check itself fails, they refuse too.
+They keep checking while they run, and stop when one of these turns up. When the link drops they stop at once, and check again when it is back. If the check itself fails, they refuse too.
 
 No check is perfect: a network that stays silent for that long looks like an empty cable. So plug the cable into the machine you want to help, not into a wall socket.
 
 ## Sharing
 
 NetworkManager does the work with its shared mode: DHCP and DNS from its own dnsmasq, and NAT. The subnet is one that nothing on the laptop uses, VPNs included.
+
+NetworkManager remembers the machines it gave an address in `/var/lib/NetworkManager/dnsmasq-<port>.leases`. That file is the one thing that stays.
 
 A firewall on the laptop that drops forwarded traffic keeps the machine offline. Docker sets up one; `share` and `boot` notice that and show the command that lets the machine through.
 

@@ -33,7 +33,7 @@ type Report struct {
 const maxNeighbors = 16
 
 // Switch reports whether n may be a switch: it says so, or doesn't say.
-func Switch(n frame.Neighbor) bool { return n.Bridge || !n.HasRoles }
+func Switch(n frame.Neighbor) bool { return n.Bridge || !n.HasRoles && !n.Card }
 
 // add takes in a frame and reports whether it told anything new.
 func (r *Report) add(f frame.Frame, xid uint32) bool {

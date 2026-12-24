@@ -191,3 +191,12 @@ func FuzzDecode(f *testing.F) {
 		}
 	})
 }
+
+func TestHold(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		f, ok := frame.Parse(frame.Hold(ft.Machine, ft.Server, ready))
+		if !ok || f.Dst != ft.Machine || frame.IsEAPRequest(f) == ready {
+			t.Errorf("ready %v: %+v", ready, f)
+		}
+	}
+}

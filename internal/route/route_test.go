@@ -103,10 +103,10 @@ func TestPrivate(t *testing.T) {
 func TestNear(t *testing.T) {
 	for device, want := range map[string]string{
 		"192.168.1.1":   "192.168.1.2",   // a /30
-		"192.168.1.2":   "192.168.1.1",   //
+		"192.168.1.2":   "192.168.1.3",   // .1 may be its gateway
 		"192.168.1.20":  "192.168.1.17",  // first of a /30, so the /29 around it
 		"192.168.1.254": "192.168.1.253", //
-		"10.0.0.128":    "10.0.0.1",      // only a /24 has it in the middle
+		"10.0.0.128":    "10.0.0.2",      // only a /24 has it in the middle
 	} {
 		got := Near(netip.MustParseAddr(device))
 		if len(got) != 253 || got[0].String() != want {

@@ -45,7 +45,7 @@ func (g *Guard) Check(f frame.Frame) string {
 		case n.Bridge:
 			return fmt.Sprintf("a switch is on this cable: %s announces itself over %s. "+
 				"If that is the machine to help, end its %s service first", who, n.Protocol, n.Protocol)
-		case !n.HasRoles:
+		case !n.HasRoles && !n.Card:
 			// Plenty of switches leave this out by default.
 			return fmt.Sprintf("%s announces itself over %s without saying what it is, as many switches do", who, n.Protocol)
 		}

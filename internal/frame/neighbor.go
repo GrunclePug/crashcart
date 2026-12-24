@@ -20,10 +20,15 @@ type Neighbor struct {
 	Address     netip.Addr // management address
 
 	// HasRoles is false when the device didn't say what it is. Bridge is true
-	// when it says it forwards frames, as a switch does. "Access point" alone
-	// doesn't count: Linux says that of any machine with a Wi-Fi card.
+	// when it says it forwards frames, as a switch and a desk phone with a port
+	// for a computer do. "Access point" alone doesn't count: Linux says that of
+	// any machine with a Wi-Fi card.
 	HasRoles bool
 	Bridge   bool
+
+	// Card is true when all it said is its MAC. Some server network cards do
+	// that by themselves; a switch names its port at least.
+	Card bool
 }
 
 // ParseNeighbor returns the announcement in f, if it is an LLDP or CDP frame.
@@ -37,6 +42,7 @@ func ParseNeighbor(f Frame) (Neighbor, bool) {
 		n, ok = parseCDP(f.Payload[8:])
 	}
 	n.MAC = f.Src
+	n.Card = !n.HasRoles && n.Name == n.MAC.String() && n.Port == n.Name
 	return n, ok
 }
 
@@ -88,7 +94,7 @@ func parseLLDP(b []byte) (Neighbor, bool) {
 			if length >= 4 {
 				enabled := binary.BigEndian.Uint16(v[2:4])
 				n.HasRoles = true
-				n.Bridge = enabled&(1<<2) != 0
+				n.Bridge = enabled&(1<<2|1<<5) != 0 // bridge, telephone
 			}
 		case 8:
 			if length >= 2 && int(v[0]) >= 1 && int(v[0]) < length {
@@ -174,7 +180,7 @@ func parseCDP(b []byte) (Neighbor, bool) {
 		case 0x0004:
 			if len(v) >= 4 {
 				n.HasRoles = true
-				n.Bridge = binary.BigEndian.Uint32(v)&(0x02|0x04|0x08) != 0 // bridges, switch
+				n.Bridge = binary.BigEndian.Uint32(v)&(0x02|0x04|0x08|0x80|0x400) != 0 // bridges, switch, phone, its relay
 			}
 		case 0x0006:
 			n.Description = text(v)

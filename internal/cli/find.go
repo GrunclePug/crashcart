@@ -74,6 +74,9 @@ func findOnce(ctx context.Context, u *ui, p port.Port, conn *packet.Conn) error 
 			}
 			u.say("%s%s asks for an address, so it has none yet: 'crashcart share' gives it one.", machine(m), hostname)
 		},
+		Tagged: func(m frame.MAC, vlan int) {
+			u.say("%s is on VLAN %d of this cable, which is out of reach.", machine(m), vlan)
+		},
 		Progress: func(s string) { u.doing("Looking for a device: %s.", s) },
 	}
 	devices, err := search.Run(ctx, func(d find.Device) {

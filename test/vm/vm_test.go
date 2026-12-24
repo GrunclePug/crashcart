@@ -553,6 +553,9 @@ func testBoot(t *testing.T, uefi bool) {
 		flap(2 * time.Second)
 	} else if os.Getenv("BIOS_ROM") != "" {
 		m.shows(t, 90*time.Second, "asks to boot from the network: BIOS.")
+		m.shows(t, 30*time.Second, "10.42.0.230 ")
+		time.Sleep(time.Second)
+		flap(time.Second)
 	}
 	m.shows(t, 90*time.Second, "iPXE is loaded")
 	m.shows(t, 60*time.Second, "loading the initramfs")
