@@ -22,6 +22,7 @@ Plug a cable from your laptop into a machine that needs help, and crashcart give
 ### Requirements
 
 * Arch Linux with NetworkManager managing the wired port, and `sudo`
+* An account that may change network settings: on Arch, one in the `wheel` group, logged in at the laptop itself
 * `dnsmasq` for `share` and `boot` (it doesn't need to be enabled: NetworkManager starts it)
 * `ipxe` for `boot`
 * To build from source: Go 1.27.5 or newer and Make
@@ -70,7 +71,9 @@ Two DHCP servers on one network break it for everyone. So `share` and `boot` fir
 * a switch announces itself (LLDP, CDP or spanning tree), or a device does without saying what it is, as many switches do, or
 * something on it belongs to a network the laptop is already on.
 
-They keep checking while they run and stop when one of these turns up. When the link drops they stop at once, and check again when it is back. If the check itself fails, they refuse too.
+They keep checking while they run, and stop when one of these turns up. When the link drops they stop at once, and check again when it is back: for four seconds if only the machine they just served is heard on it, as when that machine restarts, and for eight otherwise. If the check itself fails, they refuse too.
+
+No check is perfect: a network that stays silent for that long looks like an empty cable. So plug the cable into the machine you want to help, not into a wall socket.
 
 ## Sharing
 
@@ -95,7 +98,7 @@ The target needs
 * an x86-64 processor,
 * network boot (PXE) turned on in its firmware, BIOS or UEFI,
 * Secure Boot off,
-* about RAM_NEEDED of RAM, because the whole ISO is loaded into it.
+* at least 3 GB of RAM, because the whole ISO is loaded into it.
 
 It ends at the installer's first screen. Nothing is written to a disk until you confirm it there, on the target.
 

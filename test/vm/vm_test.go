@@ -74,14 +74,18 @@ func arch(t *testing.T) image {
 		iso := isos[len(isos)-1]
 		x := strings.TrimSuffix(iso, ".iso")
 		kernel, initramfs := "arch/boot/x86_64/vmlinuz-linux", "arch/boot/x86_64/initramfs-linux.img"
-		if err := os.MkdirAll(x, 0o755); err != nil {
-			t.Fatal(err)
+		if _, err := os.Stat(x); err != nil {
+			work, err := os.MkdirTemp(dir, "x-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := exec.Command("bsdtar", "-xf", iso, "-C", work, "--include", "loader/entries/01*", "--include", kernel, "--include", initramfs).CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			exec.Command("chmod", "-R", "u+w", work).Run() // the ISO's directories are read-only
+			os.Rename(work, x)                             // another run may have been faster
 		}
-		out, err := exec.Command("bsdtar", "-xf", iso, "-C", x, "--include", "loader/entries/01*", "--include", kernel, "--include", initramfs).CombinedOutput()
-		if err != nil {
-			t.Fatalf("%v: %s", err, out)
-		}
-		exec.Command("chmod", "-R", "u+w", x).Run() // the ISO's directories are read-only
 		entries, _ := filepath.Glob(x + "/loader/entries/01*")
 		b, err := os.ReadFile(entries[0])
 		if err != nil {
@@ -261,7 +265,7 @@ func (m *machine) shows(t *testing.T, limit time.Duration, text string) {
 func (m *machine) state(t *testing.T) string {
 	t.Helper()
 	return m.sh(t, `sysctl net.ipv4.ip_forward; sysctl -a 2>/dev/null | grep -E '\.(forwarding|disable_ipv6|accept_ra|rp_filter|addr_gen_mode|use_tempaddr) = ' | grep -v veth
-nft list ruleset; nmcli -t -f NAME,UUID,FILENAME connection show | sort
+nft -s list ruleset; nmcli -t -f NAME,UUID,FILENAME connection show | sort
 nmcli -t -f NAME,DEVICE,STATE connection show --active | grep ':activated$' | sort
 ip -4 route | sort; ip -4 -br address
 ls -A /etc/NetworkManager/dnsmasq-shared.d /etc/NetworkManager/system-connections
@@ -518,7 +522,7 @@ func testBoot(t *testing.T, uefi bool) {
 	}
 	if uefi {
 		m.shows(t, 90*time.Second, "asks to boot from the network: UEFI.")
-		target.serial(t, time.Minute, "iPXE initialising devices")
+		target.serial(t, time.Minute, `iPXE initialising devices`)
 		flap(2 * time.Second)
 	} else if os.Getenv("BIOS_ROM") != "" {
 		m.shows(t, 90*time.Second, "asks to boot from the network: BIOS.")
@@ -526,7 +530,7 @@ func testBoot(t *testing.T, uefi bool) {
 	m.shows(t, 90*time.Second, "iPXE is loaded")
 	m.shows(t, 60*time.Second, "loading the initramfs")
 	if uefi {
-		target.serial(t, time.Minute, "initramfs-linux.img... ok")
+		target.serial(t, time.Minute, `initramfs-linux\.img\.\.\.[^\n]*ok`)
 		time.Sleep(time.Second)
 		flap(3 * time.Second)
 	}

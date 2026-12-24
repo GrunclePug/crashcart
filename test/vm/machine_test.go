@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -100,12 +101,14 @@ func (m *machine) monitor(t *testing.T, command string) {
 	prompt()
 }
 
-// serial waits until the machine has written something to its serial port.
+// serial waits until the machine has written something, a regular expression,
+// to its serial port.
 func (m *machine) serial(t *testing.T, limit time.Duration, text string) {
 	t.Helper()
+	want := regexp.MustCompile(text)
 	eventually(t, limit, m.name+" writes "+text, func() error {
 		b, err := os.ReadFile(filepath.Join(cache(t), "logs", t.Name(), m.name+".log"))
-		if err == nil && !strings.Contains(string(b), text) {
+		if err == nil && !want.Match(b) {
 			err = errors.New("it hasn't")
 		}
 		return err

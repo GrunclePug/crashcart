@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"time"
 
 	"github.com/grunclepug/crashcart/internal/frame"
@@ -22,6 +23,14 @@ import (
 // about to offer takes up to 3.
 const Window = 8 * time.Second
 
+// Recheck is how long a new link is checked if nothing but a machine that was
+// served before is heard on it: the same cable, whose link dropped because the
+// machine's network card was reset. That happens several times in a network
+// boot, and iPXE sends its last request for an address 7 seconds after the
+// link is back. This still leaves time for two spanning tree frames, and for a
+// DHCP server's answer.
+const Recheck = 4 * time.Second
+
 const (
 	linkPoll       = 100 * time.Millisecond
 	cleanupTimeout = 30 * time.Second
@@ -32,7 +41,9 @@ type Session struct {
 	Conn   *packet.Conn
 	Own    frame.MAC
 	Window time.Duration
-	Link   func() (port.Link, error)
+	// Recheck is the shorter window for a cable with a known machine.
+	Recheck time.Duration
+	Link    func() (port.Link, error)
 	// Guard learns which networks the laptop is on, for each new link.
 	Guard func(context.Context) (guard.Guard, error)
 	// Up starts serving and Down ends it. Down follows every Up, even one that
@@ -43,7 +54,12 @@ type Session struct {
 	Packet func(packet.Packet)
 	// State reports progress.
 	State func(State)
+
+	known []frame.MAC // machines heard while serving
 }
+
+// maxKnown bounds known. A machine has few network cards.
+const maxKnown = 8
 
 // State is what a session is doing.
 type State int
@@ -147,9 +163,11 @@ func (s *Session) serveLink(ctx context.Context, events <-chan packet.Event, dro
 
 	poll := time.NewTicker(linkPoll)
 	defer poll.Stop()
-	checked := time.After(s.Window)
+	checked := time.NewTimer(s.Window)
+	defer checked.Stop()
 	probe := time.After(0)
 	started := time.Now()
+	stranger, serving := false, false
 	for {
 		select {
 		case <-ctx.Done():
@@ -175,6 +193,16 @@ func (s *Session) serveLink(ctx context.Context, events <-chan packet.Event, dro
 				if reason := g.Check(e.Frame); reason != "" {
 					return &Refusal{reason}
 				}
+				switch known := slices.Contains(s.known, e.Src); {
+				case serving && !known && len(s.known) < maxKnown:
+					s.known = append(s.known, e.Src)
+				case up != nil, stranger: // too late, or never mind
+				case !known:
+					stranger = true
+					checked.Reset(time.Until(started.Add(s.Window)))
+				default:
+					checked.Reset(time.Until(started.Add(s.Recheck)))
+				}
 			}
 			s.Packet(e.Packet)
 
@@ -190,7 +218,7 @@ func (s *Session) serveLink(ctx context.Context, events <-chan packet.Event, dro
 			}
 			probe = time.After(probeInterval(time.Since(started)))
 
-		case <-checked:
+		case <-checked.C:
 			s.State(Starting)
 			if err := s.Conn.FilterServing(g.Subnets); err != nil {
 				return err
@@ -203,6 +231,7 @@ func (s *Session) serveLink(ctx context.Context, events <-chan packet.Event, dro
 			if err != nil {
 				return err
 			}
+			serving = true
 			s.State(Serving)
 		}
 	}

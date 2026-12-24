@@ -82,7 +82,7 @@ func pickAddress(ctx context.Context, u *ui, p port.Port) (netip.Prefix, error) 
 // serving returns a session that tells the user what it does.
 func serving(u *ui, p port.Port, conn *packet.Conn, address netip.Prefix, each func(packet.Packet), up func(context.Context) error) *serve.Session {
 	return &serve.Session{
-		Conn: conn, Own: p.MAC, Window: serve.Window, Link: p.Link,
+		Conn: conn, Own: p.MAC, Window: serve.Window, Recheck: serve.Recheck, Link: p.Link,
 		Guard: func(ctx context.Context) (guard.Guard, error) { return newGuard(ctx, p) },
 		Up:    up,
 		Down: func(ctx context.Context) error {
@@ -96,7 +96,7 @@ func serving(u *ui, p port.Port, conn *packet.Conn, address netip.Prefix, each f
 				u.doing("Waiting for a link on %s.", p.Name)
 			case serve.Checking:
 				u.say("%s", linkName(p))
-				u.doing("Checking for %v that this isn't a real network.", serve.Window)
+				u.doing("Checking that this isn't a real network, which takes up to %v.", serve.Window)
 			case serve.Starting:
 				u.doing("Setting up %s.", p.Name)
 			case serve.Serving:
