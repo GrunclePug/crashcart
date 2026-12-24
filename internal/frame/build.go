@@ -30,6 +30,7 @@ func Discover(src MAC, xid uint32) []byte {
 	m := make([]byte, 240, 300)
 	m[0], m[1], m[2] = 1, 1, 6
 	binary.BigEndian.PutUint32(m[4:], xid)
+	m[9] = 10    // seconds without an address: some servers let others go first
 	m[10] = 0x80 // answer by broadcast
 	copy(m[28:], src[:])
 	copy(m[236:], dhcpMagic[:])
@@ -51,6 +52,19 @@ func Discover(src MAC, xid uint32) []byte {
 	copy(ip[16:], []byte{255, 255, 255, 255})
 	binary.BigEndian.PutUint16(ip[10:], checksum(ip))
 	return ethernet(Broadcast, src, TypeIPv4, append(ip, udp...))
+}
+
+// Announce is an LLDP frame with nothing in it but src and a class for simple
+// endpoints (LLDP-MED). Many switches answer a new neighbour of that kind with
+// their own announcement at once, instead of within 30 seconds. They forget it
+// after 5.
+func Announce(src MAC) []byte {
+	b := append([]byte{1 << 1, 7, 4}, src[:]...)
+	b = append(append(b, 2<<1, 7, 3), src[:]...)
+	b = append(b, 3<<1, 2, 0, 5)
+	b = append(b, 127<<1, 7, 0x00, 0x12, 0xbb, 1, 0, 1, 1)
+	b = append(b, 0, 0)
+	return ethernet(MAC{0x01, 0x80, 0xc2, 0, 0, 0x0e}, src, TypeLLDP, b)
 }
 
 // LinkLocal returns the IPv6 link-local address made from a MAC (EUI-64).

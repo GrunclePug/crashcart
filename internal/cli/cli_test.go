@@ -5,7 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -179,6 +182,41 @@ func TestDescribe(t *testing.T) {
 		if got := describe(tt.in); !slices.Equal(got, tt.want) {
 			t.Errorf("%s:\n%s", tt.name, strings.Join(got, "\n"))
 		}
+	}
+}
+
+// TestCleanUp brings the old connection back only if a killed session's
+// profile was still there. lo stands in for the port, as it has a link.
+func TestCleanUp(t *testing.T) {
+	for _, tt := range []struct {
+		name, profiles string
+		found, restore bool
+	}{
+		{"killed", "1111:crashcart:/run/NetworkManager/system-connections/crashcart.nmconnection", true, true},
+		{"rebooted since", "2222:Office:/etc/NetworkManager/system-connections/Office.nmconnection", false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := teststub.New(t)
+			e.WriteLogged("nmcli", `case "$*" in
+*"device show"*) printf '100 (connected)\nOffice\n2222\n' ;;
+*"connection show"*) echo "`+tt.profiles+`" ;;
+esac`)
+			e.PrependPATH()
+			file := filepath.Join(t.TempDir(), "session.json")
+			if err := os.WriteFile(file, []byte(`{"iface":"lo","connection":"3333"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			found, err := cleanUp(t.Context(), &ui{out: io.Discard}, file)
+			if err != nil || found != tt.found {
+				t.Errorf("found %v, %v", found, err)
+			}
+			if restored := strings.Contains(strings.Join(e.CallsFor("nmcli"), "\n"), "connection up uuid 3333"); restored != tt.restore {
+				t.Errorf("calls: %q", e.CallsFor("nmcli"))
+			}
+			if _, err := os.Stat(file); err == nil {
+				t.Error("the file is still there")
+			}
+		})
 	}
 }
 

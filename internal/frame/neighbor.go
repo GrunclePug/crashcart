@@ -20,7 +20,8 @@ type Neighbor struct {
 	Address     netip.Addr // management address
 
 	// HasRoles is false when the device didn't say what it is. Bridge is true
-	// when it says it forwards frames: a switch, or a wireless access point.
+	// when it says it forwards frames, as a switch does. "Access point" alone
+	// doesn't count: Linux says that of any machine with a Wi-Fi card.
 	HasRoles bool
 	Bridge   bool
 }
@@ -87,7 +88,7 @@ func parseLLDP(b []byte) (Neighbor, bool) {
 			if length >= 4 {
 				enabled := binary.BigEndian.Uint16(v[2:4])
 				n.HasRoles = true
-				n.Bridge = enabled&(1<<2|1<<3) != 0 // bridge, access point
+				n.Bridge = enabled&(1<<2) != 0
 			}
 		case 8:
 			if length >= 2 && int(v[0]) >= 1 && int(v[0]) < length {

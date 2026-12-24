@@ -93,7 +93,9 @@ func up(ctx context.Context, iface string, settings ...string) error {
 		return err
 	}
 	args := append([]string{"connection", "add", "save", "no", "type", "ethernet", "con-name", Profile, "ifname", iface,
-		"connection.autoconnect", "no"}, settings...)
+		"connection.autoconnect", "no",
+		// Changing the port's MAC would drop its link.
+		"ethernet.cloned-mac-address", "preserve"}, settings...)
 	if _, err := run(ctx, args...); err != nil {
 		return err
 	}

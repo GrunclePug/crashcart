@@ -137,8 +137,10 @@ func Watch(ctx context.Context, conn *packet.Conn, own frame.MAC, up func() (boo
 			return r, ctx.Err()
 		case <-time.After(left):
 		case <-discover:
-			if err := conn.Write(frame.Discover(own, xid)); err != nil {
-				return r, fmt.Errorf("ask for DHCP servers: %w", err)
+			for _, b := range [][]byte{frame.Discover(own, xid), frame.Announce(own)} {
+				if err := conn.Write(b); err != nil {
+					return r, fmt.Errorf("ask for DHCP servers and switches: %w", err)
+				}
 			}
 			if tries++; tries < 3 {
 				discover = time.After(2 * time.Second)

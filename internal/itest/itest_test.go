@@ -201,7 +201,10 @@ func TestGuardRefuses(t *testing.T) {
 		{"cdp switch", send(ft.CDP(8, 1)), "announces itself over CDP"},
 		{"spanning tree", send(ft.BPDU()), "spanning tree"},
 		{"tagged spanning tree", send(ft.Tagged(12, ft.BPDU())), "spanning tree"},
-		{"wifi subnet", send(ft.ARP(false, frame.Broadcast, ft.Machine, "192.168.1.40", "192.168.1.41")), "already on its network"},
+		{"wifi subnet", func(t *testing.T, far *packet.Conn) {
+			repeat(t, far, ft.ARP(false, frame.Broadcast, ft.Machine, "192.168.1.40", "192.168.1.41"))
+			repeat(t, far, ft.ARP(false, frame.Broadcast, ft.Server, "192.168.1.42", "192.168.1.41"))
+		}, "already on their network"},
 		{"silent wifi gateway", func(t *testing.T, far *packet.Conn) {
 			play(t, far, func(p packet.Packet) []byte {
 				if a, ok := frame.ParseARP(p.Payload); ok && a.TargetIP == netip.MustParseAddr("192.168.1.1") {
@@ -346,6 +349,40 @@ func TestKnownMachine(t *testing.T) {
 	}
 	stop()
 	wait()
+}
+
+// TestCannotStop fails to end serving when the link is lost: the session must
+// end instead of meeting the next cable while it still serves.
+func TestCannotStop(t *testing.T) {
+	t.Parallel()
+	conn, p, _, far := cable(t)
+	s, l := session(conn, p)
+	broken := errors.New("broken")
+	s.Down = func(context.Context) error { l.add("down"); return broken }
+	_, wait := run(t, s)
+	l.wait(t, "serving")
+	sh(t, "ip link set "+far+" down")
+	if err := wait(); !errors.Is(err, broken) {
+		t.Errorf("ended with %v", err)
+	}
+}
+
+// TestFirstFrame hears a switch only once, right when the link is there.
+func TestFirstFrame(t *testing.T) {
+	t.Parallel()
+	conn, p, distant, far := cable(t)
+	sh(t, "ip link set "+far+" down")
+	s, l := session(conn, p)
+	_, wait := run(t, s)
+	l.wait(t, "waiting")
+	sh(t, "ip link set "+far+" up")
+	for distant.Write(ft.LLDP(ft.LLDPOptions{Roles: true, Enabled: 1 << 2, Name: "sw1"})) != nil {
+		time.Sleep(time.Millisecond) // not up yet
+	}
+	var refusal *serve.Refusal
+	if err := wait(); !errors.As(err, &refusal) {
+		t.Errorf("ended with %v", err)
+	}
 }
 
 func TestStopWhileStarting(t *testing.T) {

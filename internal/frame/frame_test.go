@@ -38,7 +38,7 @@ func TestNeighbor(t *testing.T) {
 			with(func(n *frame.Neighbor) {
 				n.Name, n.Description, n.HasRoles, n.Bridge, n.VLAN, n.VLANName = "sw1", "Test switch 1.0", true, true, 20, "office"
 			})},
-		{"lldp access point", ft.LLDP(ft.LLDPOptions{Roles: true, Enabled: 1 << 3}),
+		{"lldp switch without a name", ft.LLDP(ft.LLDPOptions{Roles: true, Enabled: 1 << 2}),
 			with(func(n *frame.Neighbor) { n.HasRoles, n.Bridge = true, true })},
 		{"lldp host", ft.LLDP(ft.LLDPOptions{Roles: true, Enabled: 1 << 7}),
 			with(func(n *frame.Neighbor) { n.HasRoles = true })},

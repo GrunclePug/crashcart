@@ -337,6 +337,24 @@ func TestShare(t *testing.T) {
 	m.shows(t, 15*time.Second, "exit status 0")
 	same(t, m, before)
 
+	// Ctrl-Z must not freeze it, and Ctrl-\ must not end it without a cleanup.
+	m.crash(t, "share --iface "+port)
+	m.shows(t, 30*time.Second, "now gives out")
+	m.keys("C-z")
+	time.Sleep(500 * time.Millisecond)
+	if out := m.sh(t, "ps -C crashcart -o stat="); strings.Contains(out, "T") {
+		t.Errorf("Ctrl-Z stopped it: %s", out)
+	}
+	m.keys(`'C-\'`)
+	m.shows(t, 15*time.Second, "exit status 0")
+	same(t, m, before)
+
+	// The terminal goes away.
+	m.crash(t, "share --iface "+port)
+	m.shows(t, 30*time.Second, "now gives out")
+	m.sh(t, "runuser -u tester -- tmux kill-server")
+	same(t, m, before)
+
 	m.crash(t, "share --iface "+port)
 	m.shows(t, 30*time.Second, "now gives out")
 	m.sh(t, "pkill -KILL -x crashcart")
@@ -433,6 +451,15 @@ func TestFind(t *testing.T) {
 	m.sh(t, "curl -sSf -m 5 -o /dev/null http://192.168.88.1/")
 	t.Logf("find:\n%s", m.screen())
 	online()
+
+	// The device restarts with another address.
+	m.monitor(t, "set_link cable off")
+	m.shows(t, 5*time.Second, "The link was lost")
+	fixed(t, target, "172.16.5.1/24")
+	m.monitor(t, "set_link cable on")
+	target.sh(t, "ping -c 3 -W 1 172.16.5.9 >/dev/null || true")
+	m.shows(t, 30*time.Second, "http://172.16.5.1/")
+	m.sh(t, "curl -sSf -m 5 -o /dev/null http://172.16.5.1/")
 	m.keys("C-c")
 	m.shows(t, 15*time.Second, "exit status 0")
 	same(t, m, before)

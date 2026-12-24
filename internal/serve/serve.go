@@ -91,39 +91,42 @@ func (s *Session) Run(ctx context.Context) error {
 	defer stop()
 	for {
 		s.State(Waiting)
-		drops, err := s.waitForLink(ctx, events)
+		drops, first, err := s.waitForLink(ctx, events)
 		if err != nil {
 			return err
 		}
-		if err := s.serveLink(ctx, events, drops); !errors.Is(err, errLost) {
+		if err := s.serveLink(ctx, events, drops, first); !errors.Is(err, errLost) {
 			return err
 		}
 		s.State(Lost)
 	}
 }
 
-// waitForLink returns the link's drop count once it is up.
-func (s *Session) waitForLink(ctx context.Context, events <-chan packet.Event) (int, error) {
+// waitForLink returns the link's drop count once it is up, and the first frame
+// if one was faster than the look at the link: a switch may announce itself
+// right away, and then not for 30 seconds.
+func (s *Session) waitForLink(ctx context.Context, events <-chan packet.Event) (int, *packet.Event, error) {
 	poll := time.NewTicker(linkPoll)
 	defer poll.Stop()
+	var first *packet.Event
 	for {
 		link, err := s.Link()
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		if link.Up {
-			return link.Drops, nil
+			return link.Drops, first, nil
 		}
-		for wait := true; wait; {
-			select {
-			case <-ctx.Done():
-				return 0, ctx.Err()
-			case <-poll.C:
-				wait = false
-			case e := <-events:
-				if e.Err != nil && !errors.Is(e.Err, packet.ErrDown) {
-					return 0, e.Err
-				}
+		first = nil
+		select {
+		case <-ctx.Done():
+			return 0, nil, ctx.Err()
+		case <-poll.C:
+		case e := <-events:
+			if e.Err == nil {
+				first = &e
+			} else if !errors.Is(e.Err, packet.ErrDown) {
+				return 0, nil, e.Err
 			}
 		}
 	}
@@ -131,8 +134,8 @@ func (s *Session) waitForLink(ctx context.Context, events <-chan packet.Event) (
 
 // serveLink checks the cable, serves, and stops serving before it returns.
 // drops is the link's drop count: when it changes, the link was lost, however
-// briefly.
-func (s *Session) serveLink(ctx context.Context, events <-chan packet.Event, drops int) (err error) {
+// briefly. first is a frame that already came in, or nil.
+func (s *Session) serveLink(ctx context.Context, events <-chan packet.Event, drops int, first *packet.Event) (err error) {
 	s.State(Checking)
 	g, err := s.Guard(ctx)
 	if err != nil {
@@ -157,7 +160,11 @@ func (s *Session) serveLink(ctx context.Context, events <-chan packet.Event, dro
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 		defer cancel()
 		if downErr := s.Down(cleanup); downErr != nil {
-			err = errors.Join(err, fmt.Errorf("stop serving: %w", downErr))
+			downErr = fmt.Errorf("stop serving: %w", downErr)
+			if errors.Is(err, errLost) {
+				err = nil // must not lead to another link while this is still up
+			}
+			err = errors.Join(err, downErr)
 		}
 	}()
 
@@ -168,6 +175,36 @@ func (s *Session) serveLink(ctx context.Context, events <-chan packet.Event, dro
 	probe := time.After(0)
 	started := time.Now()
 	stranger, serving := false, false
+	hear := func(e packet.Event) error {
+		if errors.Is(e.Err, packet.ErrDown) {
+			return errLost
+		}
+		if e.Err != nil {
+			return e.Err
+		}
+		if !e.Sent {
+			if reason := g.Check(e.Frame); reason != "" {
+				return &Refusal{reason}
+			}
+			switch known := slices.Contains(s.known, e.Src); {
+			case serving && !known && len(s.known) < maxKnown:
+				s.known = append(s.known, e.Src)
+			case up != nil, stranger: // too late, or never mind
+			case !known:
+				stranger = true
+				checked.Reset(time.Until(started.Add(s.Window)))
+			default:
+				checked.Reset(time.Until(started.Add(s.Recheck)))
+			}
+		}
+		s.Packet(e.Packet)
+		return nil
+	}
+	if first != nil {
+		if err := hear(*first); err != nil {
+			return err
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -183,28 +220,9 @@ func (s *Session) serveLink(ctx context.Context, events <-chan packet.Event, dro
 			}
 
 		case e := <-events:
-			if errors.Is(e.Err, packet.ErrDown) {
-				return errLost
+			if err := hear(e); err != nil {
+				return err
 			}
-			if e.Err != nil {
-				return e.Err
-			}
-			if !e.Sent {
-				if reason := g.Check(e.Frame); reason != "" {
-					return &Refusal{reason}
-				}
-				switch known := slices.Contains(s.known, e.Src); {
-				case serving && !known && len(s.known) < maxKnown:
-					s.known = append(s.known, e.Src)
-				case up != nil, stranger: // too late, or never mind
-				case !known:
-					stranger = true
-					checked.Reset(time.Until(started.Add(s.Window)))
-				default:
-					checked.Reset(time.Until(started.Add(s.Recheck)))
-				}
-			}
-			s.Packet(e.Packet)
 
 		case <-probe:
 			// Probing goes on while serving: a switch port can take half a

@@ -135,6 +135,20 @@ func UDP(dst, src frame.MAC, from, to netip.AddrPort, payload []byte) []byte {
 	return Ethernet(dst, src, frame.TypeIPv4, append(ip, udp...))
 }
 
+// RouterAdvert is an IPv6 router advertisement from Server.
+func RouterAdvert() []byte {
+	from, to := frame.LinkLocal(Server).As16(), netip.MustParseAddr("ff02::1").As16()
+	icmp := []byte{134, 0, 0, 0, 64, 0, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0}
+	ip := append([]byte{0x60, 0, 0, 0, 0, byte(len(icmp)), frame.ProtoICMPv6, 255}, from[:]...)
+	return Ethernet(frame.MAC{0x33, 0x33, 0, 0, 0, 1}, Server, frame.TypeIPv6, append(append(ip, to[:]...), icmp...))
+}
+
+// EAP is an 802.1X frame: a switch's request for a login (code 1), or an
+// answer to one (code 2).
+func EAP(code byte) []byte {
+	return Ethernet(frame.MAC{0x01, 0x80, 0xc2, 0, 0, 3}, Switch, frame.TypeEAP, []byte{2, 0, 0, 5, code, 1, 0, 5, 1})
+}
+
 // Option is a DHCP option.
 type Option struct {
 	Code  byte

@@ -46,11 +46,26 @@ func findDevice(ctx context.Context, u *ui, iface string, _ []string) (err error
 		return err
 	}
 	defer conn.Close()
-	if err := waitForLink(ctx, u, p); err != nil {
-		return err
+	for {
+		if err := waitForLink(ctx, u, p); err != nil {
+			return err
+		}
+		u.say("%s", linkName(p))
+		if err := findOnce(ctx, u, p, conn); !errors.Is(err, packet.ErrDown) {
+			return err
+		}
+		// Such as when the device restarts, maybe with another address.
+		u.say("The link was lost. The next one is searched again.")
+		if _, err := nm.Remove(ctx); err != nil {
+			return err
+		}
 	}
-	u.say("%s", linkName(p))
+}
 
+// findOnce finds a device, puts the laptop on its network, and stays there
+// until the link is lost, which is packet.ErrDown. It returns nil if there is
+// nothing to find.
+func findOnce(ctx context.Context, u *ui, p port.Port, conn *packet.Conn) error {
 	search := &find.Search{
 		Conn: conn, Own: p.MAC, Up: linkUp(p),
 		AsksDHCP: func(m frame.MAC, hostname string) {
@@ -77,6 +92,10 @@ func findDevice(ctx context.Context, u *ui, iface string, _ []string) (err error
 		u.say("Nothing on this cable has an IPv4 address, or it doesn't answer.")
 		return nil
 	}
+	link, err := p.Link()
+	if err != nil {
+		return err
+	}
 	d := devices[0]
 	u.say("Found %s at %s.", machine(d.MAC), d.Addr)
 	for _, other := range devices[1:min(len(devices), 10)] {
@@ -89,8 +108,24 @@ func findDevice(ctx context.Context, u *ui, iface string, _ []string) (err error
 	}
 	reach(ctx, u, d.Addr)
 	u.say("Ctrl-C puts %s back.", p.Name)
-	<-ctx.Done()
-	return nil
+	return untilLost(ctx, p, link.Drops)
+}
+
+// untilLost returns packet.ErrDown once the link went down, however briefly;
+// drops is how often it had.
+func untilLost(ctx context.Context, p port.Port, drops int) error {
+	for {
+		if link, err := p.Link(); err != nil {
+			return err
+		} else if !link.Up || link.Drops != drops {
+			return packet.ErrDown
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 // join gives the laptop an address next to the device's.

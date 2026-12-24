@@ -30,6 +30,7 @@ const (
 	TypeQinQ = 0x88a8
 	TypeIPv6 = 0x86dd
 	TypeLLDP = 0x88cc
+	TypeEAP  = 0x888e
 )
 
 // Frame is one Ethernet frame. Type is 0 for an 802.3 frame, whose payload
@@ -182,6 +183,18 @@ func ParseUDP(ip IP) (UDP, bool) {
 		DstPort: binary.BigEndian.Uint16(b[2:4]),
 		Payload: b[8:length],
 	}, true
+}
+
+// IsRouterAdvert reports whether ip is an IPv6 router announcing itself.
+func IsRouterAdvert(ip IP) bool {
+	return ip.Protocol == ProtoICMPv6 && len(ip.Payload) >= 16 && ip.Payload[0] == 134
+}
+
+// IsEAPRequest reports whether f asks for a login, which only a switch with
+// port security (802.1X) does.
+func IsEAPRequest(f Frame) bool {
+	b := f.Payload
+	return f.Type == TypeEAP && len(b) >= 5 && b[1] == 0 && b[4] == 1
 }
 
 // SolicitedAddr returns the address an IPv6 neighbour solicitation asks about.

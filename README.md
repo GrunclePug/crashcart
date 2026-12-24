@@ -67,9 +67,11 @@ There is no configuration file.
 
 Two DHCP servers on one network break it for everyone. So `share` and `boot` first check each cable for eight seconds, and refuse if
 
-* a DHCP server answers on it,
-* a switch announces itself (LLDP, CDP or spanning tree), or a device does without saying what it is, as many switches do, or
-* something on it belongs to a network the laptop is already on.
+* a DHCP server answers on it, or a router announces an IPv6 network,
+* a switch announces itself (LLDP, CDP or spanning tree) or asks for a login (802.1X), or a device announces itself without saying what it is, as many switches do, or
+* the gateway of a network the laptop is already on is there, or several machines from that network. A single one is fine: a machine often keeps the address it had.
+
+A machine with an LLDP service of its own can look like a switch, if it has a network bridge for virtual machines or containers. End that service on it first.
 
 They keep checking while they run, and stop when one of these turns up. When the link drops they stop at once, and check again when it is back: for four seconds if only the machine they just served is heard on it, as when that machine restarts, and for eight otherwise. If the check itself fails, they refuse too.
 

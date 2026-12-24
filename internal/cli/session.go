@@ -116,7 +116,33 @@ func restore(ctx context.Context, was before) error {
 // cleanUp removes what a killed session left behind, and reports whether
 // there was anything.
 func cleanUp(ctx context.Context, u *ui, file string) (bool, error) {
-	found := false
+	found, err := nm.Remove(ctx) // first, as it may still give out addresses
+	if err != nil {
+		return found, err
+	}
+	removed := found
+	if removed {
+		u.say("Took the profile of a killed session off the port.")
+	}
+	b, err := os.ReadFile(file)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return found, err
+	}
+	if err == nil {
+		var was before
+		// Without the profile, after a reboot for example, the port has what
+		// NetworkManager or the user gave it since.
+		if removed && json.Unmarshal(b, &was) == nil {
+			if err := restore(ctx, was); err != nil {
+				// That connection may be gone for good, which must not block
+				// every later session.
+				u.say("%v", err)
+			}
+		}
+		if err := os.Remove(file); err != nil {
+			return found, err
+		}
+	}
 	if rootside.Leftover() {
 		found = true
 		u.say("Root is needed to remove %s, which a killed session left behind.", rootside.DropIn)
@@ -124,30 +150,7 @@ func cleanUp(ctx context.Context, u *ui, file string) (bool, error) {
 			return found, err
 		}
 	}
-	removed, err := nm.Remove(ctx)
-	if err != nil {
-		return found, err
-	}
-	if removed {
-		found = true
-		u.say("Took the profile of a killed session off the port.")
-	}
-	b, err := os.ReadFile(file)
-	if errors.Is(err, os.ErrNotExist) {
-		return found, nil
-	}
-	if err != nil {
-		return found, err
-	}
-	var was before
-	if json.Unmarshal(b, &was) == nil {
-		if err := restore(ctx, was); err != nil {
-			// That connection may be gone for good, which must not block
-			// every later session.
-			u.say("%v", err)
-		}
-	}
-	return true, os.Remove(file)
+	return found, nil
 }
 
 // stop is 'crashcart stop'.
@@ -157,7 +160,8 @@ func stop(ctx context.Context, u *ui, _ string, _ []string) error {
 		return err
 	}
 	defer lock.Close()
-	found, err := cleanUp(ctx, u, file)
+	// Not to be stopped halfway. Ctrl-C still ends sudo's question.
+	found, err := cleanUp(context.WithoutCancel(ctx), u, file)
 	if err != nil {
 		return err
 	}

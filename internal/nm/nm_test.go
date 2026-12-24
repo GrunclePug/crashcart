@@ -69,7 +69,7 @@ func TestRemoveOnlyItsOwn(t *testing.T) {
 }
 
 func TestProfiles(t *testing.T) {
-	const add = "nmcli connection add save no type ethernet con-name crashcart ifname eth0 connection.autoconnect no "
+	const add = "nmcli connection add save no type ethernet con-name crashcart ifname eth0 connection.autoconnect no ethernet.cloned-mac-address preserve "
 	address := netip.MustParsePrefix("10.42.0.1/24")
 	for _, tt := range []struct {
 		name string
