@@ -8,6 +8,7 @@ package vm
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -127,6 +128,51 @@ func download(t *testing.T, url, file string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// arcus returns the version of the arcus release to put into the laptop's cache
+// up front, next to the ISO, or "" if crashcart can download it. It can't after
+// 60 requests to GitHub in an hour, and then uses what is cached.
+func arcus(t *testing.T) string {
+	t.Helper()
+	var limit struct {
+		Resources struct {
+			Core struct{ Remaining int }
+		}
+	}
+	if err := json.Unmarshal([]byte(download(t, "https://api.github.com/rate_limit", "")), &limit); err != nil {
+		t.Fatal(err)
+	}
+	if limit.Resources.Core.Remaining > 10 {
+		return ""
+	}
+	const releases = "https://github.com/grunclepug/arcus/releases/"
+	resp, err := http.Head(releases + "latest") // leads to the newest one
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	version := strings.TrimPrefix(filepath.Base(resp.Request.URL.Path), "v")
+	onceArcus.Do(func() {
+		dir := filepath.Join(filepath.Dir(arch(t).iso), "arcus", version)
+		if _, err := os.Stat(dir); err == nil {
+			return
+		}
+		work, err := os.MkdirTemp(filepath.Dir(arch(t).iso), "x-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"arcus", "arcus-install"} {
+			download(t, releases+"download/v"+version+"/"+name, filepath.Join(work, name))
+		}
+		os.MkdirAll(filepath.Dir(dir), 0o755)
+		os.Chmod(work, 0o755)
+		os.Rename(work, dir) // another run may have been faster
+	})
+	t.Logf("GitHub's request limit is used up, so arcus %s comes from the cache", version)
+	return version
+}
+
+var onceArcus sync.Once
+
 // live returns the options that boot the ISO from a disk.
 func live(t *testing.T, memory string) []string {
 	i := arch(t)
@@ -213,13 +259,16 @@ useradd -m tester; echo tester:` + password + ` | chpasswd
 echo 'tester ALL=(ALL) ALL' > /etc/sudoers.d/tester
 `
 	}
+	seed := arcus(t)
 	m.sh(t, setup+`cat > /etc/polkit-1/rules.d/50-tester.rules <<'END'
 polkit.addRule(function(action, subject) {
 	if (subject.user == "tester" && action.id.indexOf("org.freedesktop.NetworkManager.") == 0) return "yes";
 });
 END
 mkfs.ext4 -q /dev/vdb
-mkdir /home/tester/.cache; mount /dev/vdb /home/tester/.cache; chown tester: /home/tester/.cache
+mkdir /home/tester/.cache; mount /dev/vdb /home/tester/.cache
+if [ -n "`+seed+`" ]; then mkdir -p /home/tester/.cache/crashcart/arcus; cp -r "/mnt/iso/arcus/`+seed+`" /home/tester/.cache/crashcart/arcus/; fi
+chown -R tester: /home/tester/.cache
 systemctl start NetworkManager
 if [ -n "`+profile+`" ]; then
 	`+profile+`
@@ -329,6 +378,7 @@ func TestShare(t *testing.T) {
 	port := m.iface(t, portMAC)
 	target := start(t, "target", append(append(live(t, "2G"), "-device", "virtio-net-pci,netdev=cable,mac="+targetMAC), b...)...)
 	target.ready(t, 2*time.Minute)
+	m.sh(t, "sysctl -q net.ipv4.conf.all.accept_redirects=0") // as ufw sets it
 	before := m.state(t)
 
 	m.crash(t, "share --iface "+port)
@@ -367,7 +417,7 @@ func TestShare(t *testing.T) {
 	if on := m.sh(t, "cat /proc/sys/net/ipv4/conf/other0/forwarding"); on != "1\n" {
 		t.Errorf("another shared connection lost forwarding:\n%s", m.screen())
 	}
-	m.sh(t, "nmcli connection delete other; sysctl -q net.ipv4.ip_forward=0 net.ipv4.conf.all.accept_redirects=1")
+	m.sh(t, "nmcli connection delete other; sysctl -q net.ipv4.ip_forward=0 net.ipv4.conf.all.accept_redirects=0")
 	same(t, m, before)
 
 	// Ctrl-Z must not freeze it, and Ctrl-\ must not end it without a cleanup.
@@ -443,7 +493,11 @@ func TestFirewall(t *testing.T) {
 func TestRealNetwork(t *testing.T) {
 	t.Parallel()
 	a, _ := cable(t)
-	m := laptop(t, a, office, "")
+	packages := ""
+	if os.Getenv("LAPTOP") == "debian-13" {
+		packages = "ifupdown dhcpcd-base" // as an install without a desktop has
+	}
+	m := laptop(t, a, office, packages)
 	lan := m.iface(t, lanMAC)
 	before := m.state(t)
 	m.crash(t, "share --iface "+lan)
@@ -464,8 +518,8 @@ func TestRealNetwork(t *testing.T) {
 chmod 600 /etc/netplan/*; netplan apply`
 		hand = "sed -i 's/renderer: networkd/renderer: NetworkManager/' /etc/netplan/60-server.yaml; netplan apply"
 	case "debian-13":
-		take = "printf 'iface " + lan + " inet dhcp\\n' >>/etc/network/interfaces; systemctl restart NetworkManager"
-		hand = "sed -i '/" + lan + "/d' /etc/network/interfaces; systemctl restart NetworkManager"
+		take = "printf 'allow-hotplug " + lan + "\\niface " + lan + " inet dhcp\\n' >>/etc/network/interfaces; systemctl restart NetworkManager; ifup " + lan
+		hand = "ifdown " + lan + "; sed -i '/" + lan + "/d' /etc/network/interfaces; systemctl restart NetworkManager"
 	default:
 		take = "printf '[keyfile]\\nunmanaged-devices=interface-name:" + lan + "\\n' >/etc/NetworkManager/conf.d/99-test.conf; systemctl restart NetworkManager"
 		hand = "rm /etc/NetworkManager/conf.d/99-test.conf; systemctl restart NetworkManager"

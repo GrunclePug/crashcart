@@ -64,7 +64,7 @@ The binary must belong to root, in a directory only root can change, because it 
 On a server install, something else often sets up the wired port, and crashcart says that NetworkManager doesn't manage it. To hand it over:
 
 * **Ubuntu Server**: set `renderer: NetworkManager` for the port in `/etc/netplan/`, then run `sudo netplan apply`.
-* **Debian without a desktop**: remove the port's lines from `/etc/network/interfaces`, then run `sudo systemctl restart NetworkManager`.
+* **Debian without a desktop**: run `sudo ifdown <port>`, remove the port's lines from `/etc/network/interfaces`, then run `sudo systemctl restart NetworkManager`.
 
 ## Usage
 

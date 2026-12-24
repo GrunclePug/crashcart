@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -239,7 +238,7 @@ var ufwConf = "/etc/ufw/ufw.conf"
 // and not for what boot adds.
 func sayFirewall(u *ui, p port.Port, subnet netip.Prefix, online bool) {
 	var names, rules []string
-	if b, err := os.ReadFile(ufwConf); err == nil && slices.Contains(strings.Split(string(b), "\n"), "ENABLED=yes") {
+	if b, err := os.ReadFile(ufwConf); err == nil && strings.Contains("\n"+string(b), "\nENABLED=yes") {
 		names = append(names, "ufw")
 		rules = append(rules, "INPUT -i %s -p udp --dport 67", "INPUT -i %s -s "+subnet.String())
 	}
