@@ -32,7 +32,7 @@ Plug a cable from your laptop into a machine that needs help, and crashcart give
 | Also `share` and `boot` | `dnsmasq nftables` | `dnsmasq-base`, and `nftables` on Debian or `iptables` on Ubuntu |
 | Also `boot` | `ipxe libarchive gnupg archlinux-keyring` | `ipxe libarchive-tools gpgv archlinux-keyring` |
 
-Desktops come with most of these, and crashcart names any that is missing when it needs it. Nothing has to be enabled: NetworkManager starts dnsmasq itself. On Debian and Ubuntu, `dnsmasq-base` is all it takes; the `dnsmasq` package adds a DNS server that runs all the time.
+Desktops come with most of these, and crashcart names any that is missing when it needs it. Nothing has to be enabled: NetworkManager starts dnsmasq itself. On Debian and Ubuntu, `dnsmasq-base` is all it takes; the `dnsmasq` package adds a DNS server that runs all the time. On Debian 13 and Ubuntu 24.04, `ipxe` also brings `grub-ipxe`, which adds iPXE to the laptop's own boot menu.
 
 ### Download
 
