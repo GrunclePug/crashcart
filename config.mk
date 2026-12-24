@@ -1,0 +1,10 @@
+APP      = crashcart
+VERSION  = 0.1.0
+PREFIX  ?= /usr/local
+
+GO       = go
+GOFLAGS  = -trimpath
+LDFLAGS  = -s -w -X main.Version=$(VERSION)
+
+# How long each fuzz target runs in 'make fuzz'.
+FUZZTIME = 20s

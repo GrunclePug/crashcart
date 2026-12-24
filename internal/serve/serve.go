@@ -1,0 +1,219 @@
+// Package serve runs the port while it gives out addresses. It is the one
+// place that decides when that is allowed: a cable is checked before anything
+// is served on it, stays watched while it is, and is checked again whenever
+// the link was lost.
+package serve
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"time"
+
+	"github.com/grunclepug/crashcart/internal/frame"
+	"github.com/grunclepug/crashcart/internal/guard"
+	"github.com/grunclepug/crashcart/internal/packet"
+	"github.com/grunclepug/crashcart/internal/port"
+)
+
+// Window is how long a cable is checked before serving. Spanning tree frames
+// come every 2 seconds, and a DHCP server that first pings the address it is
+// about to offer takes up to 3.
+const Window = 8 * time.Second
+
+const (
+	linkPoll       = 100 * time.Millisecond
+	cleanupTimeout = 30 * time.Second
+)
+
+// Session serves one port.
+type Session struct {
+	Conn   *packet.Conn
+	Own    frame.MAC
+	Window time.Duration
+	Link   func() (port.Link, error)
+	// Guard learns which networks the laptop is on, for each new link.
+	Guard func(context.Context) (guard.Guard, error)
+	// Up starts serving and Down ends it. Down follows every Up, even one that
+	// failed or was cancelled.
+	Up, Down func(context.Context) error
+	// Packet sees every frame on a cable that passed the check, and those that
+	// came in during it.
+	Packet func(packet.Packet)
+	// State reports progress.
+	State func(State)
+}
+
+// State is what a session is doing.
+type State int
+
+// The states, in order.
+const (
+	Waiting  State = iota // for a link
+	Checking              // the cable
+	Starting
+	Serving
+	Lost // the link; serving has ended
+)
+
+// Refusal is why a cable must not be served.
+type Refusal struct{ Reason string }
+
+func (r *Refusal) Error() string { return r.Reason }
+
+var errLost = errors.New("the link was lost")
+
+// Run serves until ctx ends or the cable turns out to lead to a real network,
+// which is a *Refusal. Nothing is served anymore when it returns.
+func (s *Session) Run(ctx context.Context) error {
+	// Frames from before, maybe from another cable, say nothing about this one.
+	if err := s.Conn.Drain(); err != nil {
+		return fmt.Errorf("check the cable: %w", err)
+	}
+	events, stop := s.Conn.Frames()
+	defer stop()
+	for {
+		s.State(Waiting)
+		drops, err := s.waitForLink(ctx, events)
+		if err != nil {
+			return err
+		}
+		if err := s.serveLink(ctx, events, drops); !errors.Is(err, errLost) {
+			return err
+		}
+		s.State(Lost)
+	}
+}
+
+// waitForLink returns the link's drop count once it is up.
+func (s *Session) waitForLink(ctx context.Context, events <-chan packet.Event) (int, error) {
+	poll := time.NewTicker(linkPoll)
+	defer poll.Stop()
+	for {
+		link, err := s.Link()
+		if err != nil {
+			return 0, err
+		}
+		if link.Up {
+			return link.Drops, nil
+		}
+		for wait := true; wait; {
+			select {
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			case <-poll.C:
+				wait = false
+			case e := <-events:
+				if e.Err != nil && !errors.Is(e.Err, packet.ErrDown) {
+					return 0, e.Err
+				}
+			}
+		}
+	}
+}
+
+// serveLink checks the cable, serves, and stops serving before it returns.
+// drops is the link's drop count: when it changes, the link was lost, however
+// briefly.
+func (s *Session) serveLink(ctx context.Context, events <-chan packet.Event, drops int) (err error) {
+	s.State(Checking)
+	g, err := s.Guard(ctx)
+	if err != nil {
+		return fmt.Errorf("can't check the cable, so nothing is served: %w", err)
+	}
+	if err := s.Conn.Unfilter(); err != nil {
+		return err
+	}
+
+	upCtx, cancelUp := context.WithCancel(ctx)
+	var up chan error // set once Up was called
+	upDone := false
+	defer func() {
+		cancelUp()
+		if up == nil {
+			return
+		}
+		if !upDone {
+			<-up
+		}
+		// Not ctx: cleaning up is most needed when that has ended.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
+		if downErr := s.Down(cleanup); downErr != nil {
+			err = errors.Join(err, fmt.Errorf("stop serving: %w", downErr))
+		}
+	}()
+
+	poll := time.NewTicker(linkPoll)
+	defer poll.Stop()
+	checked := time.After(s.Window)
+	probe := time.After(0)
+	started := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+
+		case <-poll.C:
+			link, err := s.Link()
+			if err != nil {
+				return err
+			}
+			if !link.Up || link.Drops != drops {
+				return errLost
+			}
+
+		case e := <-events:
+			if errors.Is(e.Err, packet.ErrDown) {
+				return errLost
+			}
+			if e.Err != nil {
+				return e.Err
+			}
+			if !e.Sent {
+				if reason := g.Check(e.Frame); reason != "" {
+					return &Refusal{reason}
+				}
+			}
+			s.Packet(e.Packet)
+
+		case <-probe:
+			// Probing goes on while serving: a switch port can take half a
+			// minute to let the first frame through to the network behind it.
+			for _, b := range g.Probes(s.Own, rand.Uint32()) {
+				if err := s.Conn.Write(b); errors.Is(err, packet.ErrDown) {
+					return errLost
+				} else if err != nil {
+					return fmt.Errorf("can't check the cable, so nothing is served: %w", err)
+				}
+			}
+			probe = time.After(probeInterval(time.Since(started)))
+
+		case <-checked:
+			s.State(Starting)
+			if err := s.Conn.FilterServing(g.Subnets); err != nil {
+				return err
+			}
+			up = make(chan error, 1)
+			go func() { up <- s.Up(upCtx) }()
+
+		case err := <-up:
+			upDone = true
+			if err != nil {
+				return err
+			}
+			s.State(Serving)
+		}
+	}
+}
+
+func probeInterval(elapsed time.Duration) time.Duration {
+	switch {
+	case elapsed < Window:
+		return 2 * time.Second
+	case elapsed < time.Minute:
+		return 5 * time.Second
+	}
+	return 30 * time.Second
+}

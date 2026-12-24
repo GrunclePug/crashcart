@@ -1,0 +1,65 @@
+include config.mk
+
+export CGO_ENABLED = 0
+
+SRC = $(shell find cmd internal -type f 2>/dev/null) go.mod go.sum config.mk
+
+all: build
+
+build: bin/$(APP)
+
+# A real file target, so 'sudo make install' only copies and never builds as
+# root.
+bin/$(APP): $(SRC)
+	@mkdir -p bin
+	$(GO) build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $@ ./cmd/$(APP)
+
+run:
+	$(GO) run ./cmd/$(APP) $(ARGS)
+
+test:
+	$(GO) test -v ./...
+
+# Fuzzes the parsers that read frames from the cable.
+fuzz:
+	$(GO) test ./internal/frame -run '^$$' -fuzz '^FuzzDecode$$' -fuzztime $(FUZZTIME)
+
+# Real packets over veth pairs in a network namespace of its own. Needs no
+# root, only unprivileged user namespaces.
+itest:
+	$(GO) test -c -tags itest -o bin/itest ./internal/itest
+	unshare --user --map-root-user --net --mount bin/itest -test.v $(ITESTFLAGS)
+
+# The whole tool between two virtual machines. Needs qemu-base and edk2-ovmf;
+# the Arch ISO is cached in ~/.cache/crashcart. SCENARIOS picks them.
+vm-test: build
+	test/vm/run.sh $(SCENARIOS)
+
+fmt:
+	$(GO) fmt ./...
+
+lint:
+	$(GO) vet ./...
+	$(GO) vet -tags itest ./internal/itest
+	$(GO) tool staticcheck ./...
+	$(GO) tool staticcheck -tags itest ./internal/itest
+
+vuln:
+	$(GO) tool govulncheck ./...
+
+# The assets of a GitHub release.
+release: build
+	mkdir -p dist
+	cp bin/$(APP) dist/$(APP)-linux-amd64
+	cd dist && sha256sum $(APP)-linux-amd64 > SHA256SUMS
+
+clean:
+	rm -rf bin dist
+
+install: bin/$(APP)
+	install -Dm755 bin/$(APP) $(DESTDIR)$(PREFIX)/bin/$(APP)
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/$(APP)
+
+.PHONY: all build run test fuzz itest vm-test fmt lint vuln release clean install uninstall
