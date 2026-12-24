@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
 
@@ -69,6 +69,8 @@ func pickAddress(ctx context.Context, u *ui, p port.Port) (netip.Prefix, error) 
 			return netip.Prefix{}, fmt.Errorf("%s is what connects this laptop to the internet", p.Name)
 		}
 		u.say("This laptop has no internet connection to share: the machine will get an address, and nothing else.")
+	} else {
+		sayDocker(u, p)
 	}
 	subnet, err := routes.FreeSubnet(p.Name)
 	if err != nil {
@@ -203,7 +205,12 @@ func (c *clients) packet(p packet.Packet) {
 	c.u.say("%s has the fixed address %s, so it won't ask for one here. 'crashcart find' reaches it.", machine(a.SenderMAC), a.SenderIP)
 }
 
-// dockerRuns reports whether Docker is running.
-func dockerRuns(ctx context.Context) bool {
-	return exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", "docker.service").Run() == nil
+// sayDocker warns about Docker's firewall, which drops everything it doesn't
+// know that the laptop forwards. It outlives Docker itself, as docker0 does.
+func sayDocker(u *ui, p port.Port) {
+	if _, err := net.InterfaceByName("docker0"); err != nil {
+		return
+	}
+	u.say(`Docker's firewall keeps the machine off the internet. This lets it through until the next reboot:
+  sudo iptables -I DOCKER-USER -i %s -j ACCEPT && sudo iptables -I DOCKER-USER -o %s -j ACCEPT`, p.Name, p.Name)
 }

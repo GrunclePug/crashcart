@@ -100,6 +100,18 @@ func (m *machine) monitor(t *testing.T, command string) {
 	prompt()
 }
 
+// serial waits until the machine has written something to its serial port.
+func (m *machine) serial(t *testing.T, limit time.Duration, text string) {
+	t.Helper()
+	eventually(t, limit, m.name+" writes "+text, func() error {
+		b, err := os.ReadFile(filepath.Join(cache(t), "logs", t.Name(), m.name+".log"))
+		if err == nil && !strings.Contains(string(b), text) {
+			err = errors.New("it hasn't")
+		}
+		return err
+	})
+}
+
 // screenshot saves the machine's screen next to its log.
 func (m *machine) screenshot(t *testing.T, what string) {
 	file := filepath.Join(cache(t), "logs", t.Name(), m.name+"-"+what+".png")

@@ -68,7 +68,10 @@ func sudo(ctx context.Context, background bool, op string, operands ...string) e
 	}
 	cmd := exec.CommandContext(ctx, "sudo", args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stderr, os.Stderr
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) } // so sudo restores the terminal
+	// SIGTERM, so that sudo restores the terminal. While it asks for the
+	// password it runs as root and can't be sent one, but Ctrl-C and a closed
+	// terminal reach it by themselves.
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
@@ -159,26 +162,25 @@ func open(ctx context.Context, background bool, op, iface string, operands ...st
 // takes the raw socket from it.
 func receive(l *net.UnixListener, uid uint32) (*os.File, *net.UnixConn, error) {
 	l.SetDeadline(time.Now().Add(answerTimeout))
-	channel, err := l.AcceptUnix()
-	if err != nil {
-		return nil, nil, fmt.Errorf("the root side didn't answer: %w", err)
+	for {
+		channel, err := l.AcceptUnix()
+		if err != nil {
+			return nil, nil, fmt.Errorf("the root side didn't answer: %w", err)
+		}
+		if peer, err := peerUID(channel); err != nil || peer != uid {
+			channel.Close() // someone else on this laptop
+			continue
+		}
+		sock, err := receiveFrom(channel)
+		if err != nil {
+			channel.Close()
+			return nil, nil, err
+		}
+		return sock, channel, nil
 	}
-	sock, err := receiveFrom(channel, uid)
-	if err != nil {
-		channel.Close()
-		return nil, nil, err
-	}
-	return sock, channel, nil
 }
 
-func receiveFrom(channel *net.UnixConn, uid uint32) (*os.File, error) {
-	peer, err := peerUID(channel)
-	if err != nil {
-		return nil, err
-	}
-	if peer != uid {
-		return nil, fmt.Errorf("user %d answered instead of root", peer)
-	}
+func receiveFrom(channel *net.UnixConn) (*os.File, error) {
 	channel.SetDeadline(time.Now().Add(answerTimeout))
 	oob := make([]byte, syscall.CmsgSpace(4))
 	_, n, _, _, err := channel.ReadMsgUnix(make([]byte, 1), oob)

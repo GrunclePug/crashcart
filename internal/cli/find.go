@@ -109,19 +109,22 @@ func join(ctx context.Context, u *ui, p port.Port, conn *packet.Conn, d find.Dev
 	subnet := netip.PrefixFrom(d.Addr, bits).Masked()
 	candidates := slices.DeleteFunc(route.Near(d.Addr), func(a netip.Addr) bool { return !subnet.Contains(a) })
 
+	vital := vitals(routes, p.Name)
+	if why := vital[d.Addr]; why != "" {
+		return fmt.Errorf("the device's address %s is also %s, so %s can't lead there without cutting that off: "+
+			"connect this laptop to another network (or none) and try again", d.Addr, why, p.Name)
+	}
+	candidates = slices.DeleteFunc(candidates, func(a netip.Addr) bool { return vital[a] != "" })
+
+	// Only the way to the device itself may change if its network is one the
+	// laptop reaches elsewhere. The device chose that network, so this mustn't
+	// give it the way to anything the laptop uses.
 	var only netip.Addr
-	if r, overlaps := routes.Overlaps(subnet, p.Name); overlaps {
-		// The device's network is one the laptop already uses elsewhere. Only
-		// the way to the device itself may change.
-		if why := vital(routes, d.Addr, p.Name); why != "" {
-			return fmt.Errorf("the device's address %s is also %s, so %s can't lead there without cutting that off: "+
-				"connect this laptop to another network (or none) and try again", d.Addr, why, p.Name)
-		}
+	if why := usedElsewhere(routes, vital, subnet, p.Name); why != "" {
 		only = d.Addr
 		bits = 32
-		candidates = slices.DeleteFunc(candidates, func(a netip.Addr) bool { return vital(routes, a, p.Name) != "" })
 		candidates = unusedElsewhere(ctx, candidates[:min(len(candidates), 16)], p.Name)
-		u.say("Its network overlaps %s on %s, so only %s goes over the cable.", r.Dst, r.Dev, d.Addr)
+		u.say("%s, so only %s goes over the cable.", why, d.Addr)
 	}
 	own, err := find.Free(ctx, conn, p.MAC, candidates)
 	if err != nil {
@@ -134,27 +137,45 @@ func join(ctx context.Context, u *ui, p port.Port, conn *packet.Conn, d find.Dev
 	return nil
 }
 
-// vital returns what the laptop's other connections need an address for, or
-// "": taking it over the cable would break them.
-func vital(routes route.Table, a netip.Addr, dev string) string {
+// usedElsewhere returns why a device's subnet can't be the cable's alone, or
+// "" if it can.
+func usedElsewhere(routes route.Table, vital map[netip.Addr]string, subnet netip.Prefix, dev string) string {
+	if r, overlaps := routes.Overlaps(subnet, dev); overlaps {
+		return fmt.Sprintf("Its network overlaps %s on %s", r.Dst, r.Dev)
+	}
+	for a, why := range vital {
+		if subnet.Contains(a) {
+			return fmt.Sprintf("Its network has %s in it, %s", a, why)
+		}
+	}
+	if !route.Private(subnet) {
+		return "Its address isn't a private one"
+	}
+	return ""
+}
+
+// vitals returns the addresses the laptop's other connections need, and what
+// for: taking one over the cable would break them.
+func vitals(routes route.Table, dev string) map[netip.Addr]string {
+	out := map[netip.Addr]string{}
+	for _, file := range []string{"/etc/resolv.conf", "/run/NetworkManager/no-stub-resolv.conf"} {
+		b, _ := os.ReadFile(file)
+		for _, a := range nameservers(string(b)) {
+			out[a] = "this laptop's DNS server"
+		}
+	}
 	for _, r := range routes {
 		if r.Dev == dev {
 			continue
 		}
-		if r.Gateway == a {
-			return "the gateway of " + r.Dev
+		if r.Gateway.IsValid() {
+			out[r.Gateway] = "the gateway of " + r.Dev
 		}
-		if r.Local && r.Dst.IsSingleIP() && r.Dst.Addr() == a {
-			return "this laptop's own on " + r.Dev
-		}
-	}
-	for _, file := range []string{"/etc/resolv.conf", "/run/NetworkManager/no-stub-resolv.conf"} {
-		b, _ := os.ReadFile(file)
-		if slices.Contains(nameservers(string(b)), a) {
-			return "this laptop's DNS server"
+		if r.Local && r.Dst.IsSingleIP() {
+			out[r.Dst.Addr()] = "this laptop's own on " + r.Dev
 		}
 	}
-	return ""
+	return out
 }
 
 func nameservers(resolvConf string) []netip.Addr {

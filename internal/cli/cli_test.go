@@ -182,15 +182,29 @@ func TestDescribe(t *testing.T) {
 	}
 }
 
-func TestVital(t *testing.T) {
+func TestVitals(t *testing.T) {
 	routes := route.Table{
 		{Dst: netip.MustParsePrefix("0.0.0.0/0"), Dev: "wlan0", Gateway: netip.MustParseAddr("192.0.2.1")},
 		{Dst: netip.MustParsePrefix("192.0.2.5/32"), Dev: "wlan0", Local: true},
 		{Dst: netip.MustParsePrefix("192.0.2.6/32"), Dev: "eth0", Local: true},
 	}
+	vital := vitals(routes, "eth0")
 	for a, want := range map[string]string{"192.0.2.1": "the gateway of wlan0", "192.0.2.5": "this laptop's own on wlan0", "192.0.2.6": "", "192.0.2.7": ""} {
-		if got := vital(routes, netip.MustParseAddr(a), "eth0"); got != want {
+		if got := vital[netip.MustParseAddr(a)]; got != want {
 			t.Errorf("%s: %q, want %q", a, got, want)
+		}
+	}
+	routes = append(routes, route.Route{Dst: netip.MustParsePrefix("10.8.0.0/24"), Dev: "tun0"})
+	vital = map[netip.Addr]string{netip.MustParseAddr("192.168.5.53"): "this laptop's DNS server"}
+	for subnet, want := range map[string]string{
+		"192.168.88.0/24": "",
+		"10.0.0.0/8":      "Its network overlaps 10.8.0.0/24 on tun0",
+		"192.168.5.0/24":  "Its network has 192.168.5.53 in it, this laptop's DNS server",
+		"203.0.113.0/24":  "Its address isn't a private one",
+		"192.0.0.0/8":     "Its network overlaps 192.0.2.5/32 on wlan0",
+	} {
+		if got := usedElsewhere(routes, vital, netip.MustParsePrefix(subnet), "eth0"); got != want {
+			t.Errorf("%s: %q, want %q", subnet, got, want)
 		}
 	}
 	got := nameservers("# x\nnameserver 192.0.2.53\nnameserver fe80::1%wlan0\nsearch lan\nnameserver\n")

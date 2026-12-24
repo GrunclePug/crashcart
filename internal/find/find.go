@@ -196,7 +196,7 @@ func (s *Search) hear(f frame.Frame) bool {
 					s.bits[d.Server] = d.Bits
 				}
 				s.hint(d.Server)
-			} else if !s.asked[f.Src] {
+			} else if !s.asked[f.Src] && len(s.asked) < maxDevices {
 				s.asked[f.Src] = true
 				s.AsksDHCP(f.Src, d.Hostname)
 			}

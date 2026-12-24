@@ -7,6 +7,7 @@ package rootside
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -173,11 +174,12 @@ const (
 )
 
 // holdDropIn writes and removes the drop-in as asked, and removes it when the
-// user's side goes away, however it does. Signals don't end it: only that does.
-func holdDropIn(channel io.ReadWriter, server netip.AddrPort) error {
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
-	defer signal.Stop(signals)
+// user's side goes away, however it does, or on a signal: sudo sends one when
+// it is ended itself.
+func holdDropIn(channel io.ReadWriteCloser, server netip.AddrPort) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
+	defer stop()
+	defer context.AfterFunc(ctx, func() { channel.Close() })()
 	defer removeDropIn()
 
 	lines := bufio.NewScanner(io.LimitReader(channel, 1<<20))
@@ -228,5 +230,6 @@ dhcp-boot=tag:!ipxe,tag:uefi,x86_64/ipxe.efi
 `, TFTPRoot, server)
 }
 
-// answerTimeout bounds the wait for the root side once it runs.
-const answerTimeout = 10 * time.Second
+// answerTimeout bounds the wait for the root side once it runs. A test shortens
+// it.
+var answerTimeout = 10 * time.Second

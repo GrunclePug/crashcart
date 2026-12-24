@@ -7,6 +7,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/grunclepug/rig/execsys"
 )
@@ -127,7 +128,9 @@ func TestHandover(t *testing.T) {
 		t.Errorf("without a socket: %v", err)
 	}
 	hand(syscall.UnixRights(int(w.Fd())))
-	if _, _, err := receive(l, uid+1); err == nil || !strings.Contains(err.Error(), "answered instead of root") {
+	defer func(d time.Duration) { answerTimeout = d }(answerTimeout)
+	answerTimeout = 100 * time.Millisecond
+	if _, _, err := receive(l, uid+1); err == nil || !strings.Contains(err.Error(), "the root side didn't answer") {
 		t.Errorf("another user: %v", err)
 	}
 	if _, err := dial(channel, uid+1); err == nil || !strings.Contains(err.Error(), "belongs to user") {

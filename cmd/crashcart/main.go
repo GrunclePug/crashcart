@@ -36,7 +36,7 @@ func run() int {
 
 	// The context stays in place until the end, so a second Ctrl-C doesn't
 	// interrupt the cleanup, and neither does a terminal that goes away.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer stop()
 	defer tty.CatchSIGPIPE()()
 	return cli.Run(ctx, os.Args[1:], Version)

@@ -171,6 +171,8 @@ for f in arcus-install arcus; do
 	}
 	chmod +x "$f"
 done
+# The download of the root filesystem, which has been copied since.
+umount /run/archiso/httpspace 2>/dev/null
 ./arcus-install
 echo "To start the installer again: /root/arcus-install"
 `, "BASE", "http://"+base.String())

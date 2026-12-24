@@ -91,6 +91,15 @@ func TestParseNeighbors(t *testing.T) {
 	}
 }
 
+func TestPrivate(t *testing.T) {
+	for p, want := range map[string]bool{"10.0.0.0/8": true, "10.1.2.0/24": true, "172.31.0.0/24": true, "172.32.0.0/24": false,
+		"192.168.0.0/16": true, "192.160.0.0/12": false, "169.254.0.0/16": true, "1.1.1.0/24": false} {
+		if got := Private(netip.MustParsePrefix(p)); got != want {
+			t.Errorf("%s: %v", p, got)
+		}
+	}
+}
+
 func TestNear(t *testing.T) {
 	for device, want := range map[string]string{
 		"192.168.1.1":   "192.168.1.2",   // a /30

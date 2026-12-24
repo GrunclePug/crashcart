@@ -26,7 +26,9 @@ func hostOrder(v uint16) uint16 {
 }
 
 // Open opens a raw socket that sees every frame on one port, in both
-// directions. It needs CAP_NET_RAW. Everything after this works unprivileged.
+// directions. It needs CAP_NET_RAW. Everything after this works unprivileged,
+// and that includes binding the socket to another port: whoever holds it could
+// listen anywhere.
 func Open(ifindex int) (*os.File, error) {
 	if ifindex <= 0 {
 		return nil, fmt.Errorf("open raw socket: invalid interface index %d", ifindex)

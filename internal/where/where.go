@@ -29,6 +29,9 @@ type Report struct {
 	Servers      []frame.DHCP     // one offer per DHCP server
 }
 
+// maxNeighbors bounds what a device that makes them up can print.
+const maxNeighbors = 16
+
 // Switch reports whether n may be a switch: it says so, or doesn't say.
 func Switch(n frame.Neighbor) bool { return n.Bridge || !n.HasRoles }
 
@@ -47,6 +50,9 @@ func (r *Report) add(f frame.Frame, xid uint32) bool {
 	if n, ok := frame.ParseNeighbor(f); ok {
 		i := slices.IndexFunc(r.Neighbors, func(o frame.Neighbor) bool { return o.MAC == n.MAC })
 		if i < 0 {
+			if len(r.Neighbors) == maxNeighbors {
+				return news
+			}
 			r.Neighbors = append(r.Neighbors, n)
 			return true
 		}
@@ -54,7 +60,7 @@ func (r *Report) add(f frame.Frame, xid uint32) bool {
 		news = news || merged != r.Neighbors[i]
 		r.Neighbors[i] = merged
 	}
-	if d, ok := frame.FrameDHCP(f); ok && d.Reply && d.Type == frame.DHCPOffer && d.XID == xid &&
+	if d, ok := frame.FrameDHCP(f); ok && d.Reply && d.Type == frame.DHCPOffer && d.XID == xid && len(r.Servers) < maxNeighbors &&
 		!slices.ContainsFunc(r.Servers, func(o frame.DHCP) bool { return o.Server == d.Server }) {
 		r.Servers = append(r.Servers, d)
 		news = true

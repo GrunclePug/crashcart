@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/grunclepug/rig/atomicfile"
@@ -49,6 +51,8 @@ func takeLock() (*flock.Lock, string, error) {
 
 // begin cleans up after a killed session and remembers how the port is set up.
 func begin(ctx context.Context, u *ui, p port.Port) (*session, error) {
+	// Ctrl-Z would leave the port as it is, with nobody watching the cable.
+	signal.Ignore(syscall.SIGTSTP)
 	lock, file, err := takeLock()
 	if err != nil {
 		return nil, err

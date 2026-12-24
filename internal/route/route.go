@@ -199,6 +199,19 @@ func Near(device netip.Addr) []netip.Addr {
 	return out
 }
 
+// private are the ranges that networks number themselves from.
+var private = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("172.16.0.0/12"), netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("169.254.0.0/16"), netip.MustParsePrefix("100.64.0.0/10"),
+}
+
+// Private reports whether all of p is outside the public internet.
+func Private(p netip.Prefix) bool {
+	return slices.ContainsFunc(private, func(b netip.Prefix) bool {
+		return b.Bits() <= p.Bits() && b.Contains(p.Addr())
+	})
+}
+
 // Default reports whether a default route goes over dev.
 func (t Table) Default(dev string) bool {
 	for _, r := range t {

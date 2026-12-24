@@ -8,6 +8,7 @@ package vm
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -141,10 +142,20 @@ func cable(t *testing.T) (laptop, target []string) {
 
 const password = "crashcart"
 
+// office is a saved profile for the wired port, which crashcart has to bring
+// back.
+const office = `[connection]\nid=office\nuuid=11111111-2222-4333-8444-555555555555\ntype=ethernet\n` +
+	`[ethernet]\nmac-address=` + portMAC + `\n[ipv4]\nmethod=manual\naddress1=192.0.2.10/24\nnever-default=true\n[ipv6]\nmethod=disabled\n`
+
 // laptop boots the machine crashcart runs on. It gets the packages crashcart
-// needs, and a user who has to type a password for sudo.
-func laptop(t *testing.T, cableEnd []string, packages string) *machine {
+// needs, and a user who has to type a password for sudo. Its wired port has the
+// profile given, or if that is empty, the one NetworkManager makes up.
+func laptop(t *testing.T, cableEnd []string, profile, packages string) *machine {
 	t.Helper()
+	settled := "2"
+	if profile != "" {
+		settled = "3"
+	}
 	// A disk for the user's cache, which has to hold the ISO's files.
 	disk, err := os.CreateTemp(cache(t), "disk-")
 	if err != nil {
@@ -170,6 +181,10 @@ until curl -sf -o /dev/null https://archlinux.org; do sleep 0.5; done
 pacman -Sy --noconfirm --needed networkmanager ipxe nftables `+packages+` >/tmp/pacman.log || { tail /tmp/pacman.log; exit 1; }
 install -m 755 /mnt/bin/crashcart /usr/bin/crashcart
 systemctl disable --now systemd-networkd.socket systemd-networkd iwd >/dev/null 2>&1 || true
+if [ -n "`+profile+`" ]; then
+	printf '%b' "`+profile+`" >/etc/NetworkManager/system-connections/office.nmconnection
+	chmod 600 /etc/NetworkManager/system-connections/office.nmconnection
+fi
 systemctl start NetworkManager
 mkfs.ext4 -q /dev/vdb
 useradd -m tester; mkdir /home/tester/.cache; mount /dev/vdb /home/tester/.cache; chown tester: /home/tester/.cache; echo tester:`+password+` | chpasswd
@@ -179,7 +194,8 @@ polkit.addRule(function(action, subject) {
 	if (subject.user == "tester" && action.id.indexOf("org.freedesktop.NetworkManager.") == 0) return "yes";
 });
 END
-until curl -sf -o /dev/null https://archlinux.org; do sleep 0.5; done`)
+until curl -sf -o /dev/null https://archlinux.org; do sleep 0.5; done
+until [ "$(nmcli -t -f DEVICE,STATE device | grep -c '^[^l].*:connected$')" -ge `+settled+` ]; do sleep 0.5; done`)
 	return m
 }
 
@@ -245,25 +261,40 @@ func (m *machine) shows(t *testing.T, limit time.Duration, text string) {
 func (m *machine) state(t *testing.T) string {
 	t.Helper()
 	return m.sh(t, `sysctl net.ipv4.ip_forward; sysctl -a 2>/dev/null | grep -E '\.(forwarding|disable_ipv6|accept_ra|rp_filter|addr_gen_mode|use_tempaddr) = ' | grep -v veth
-nft list ruleset; nmcli -t -f NAME,UUID,FILENAME,DEVICE connection show | sort
-ip -4 route; ls -A /etc/NetworkManager/dnsmasq-shared.d /etc/NetworkManager/system-connections
-pgrep -a dnsmasq; pgrep -af exec-system; true`)
+nft list ruleset; nmcli -t -f NAME,UUID,FILENAME connection show | sort
+nmcli -t -f NAME,DEVICE,STATE connection show --active | grep ':activated$' | sort
+ip -4 route | sort; ip -4 -br address
+ls -A /etc/NetworkManager/dnsmasq-shared.d /etc/NetworkManager/system-connections
+ps -C dnsmasq,crashcart,sudo -o args=; true`)
 }
 
+// same waits until the laptop is as it was.
 func same(t *testing.T, m *machine, before string) {
 	t.Helper()
 	eventually(t, 15*time.Second, "the laptop is as it was", func() error {
-		if after := m.state(t); after != before {
-			return fmt.Errorf("before:\n%s\nafter:\n%s", before, after)
+		after := m.state(t)
+		if after == before {
+			return nil
 		}
-		return nil
+		var diff strings.Builder
+		for line := range strings.Lines(before) {
+			if !strings.Contains(after, line) {
+				diff.WriteString("- " + line)
+			}
+		}
+		for line := range strings.Lines(after) {
+			if !strings.Contains(before, line) {
+				diff.WriteString("+ " + line)
+			}
+		}
+		return fmt.Errorf("changed:\n%s", diff.String())
 	})
 }
 
 func TestShare(t *testing.T) {
 	t.Parallel()
 	a, b := cable(t)
-	m := laptop(t, a, "")
+	m := laptop(t, a, office, "")
 	port := m.iface(t, portMAC)
 	target := start(t, "target", append(append(live(t, "2G"), "-device", "virtio-net-pci,netdev=cable,mac="+targetMAC), b...)...)
 	target.ready(t, 2*time.Minute)
@@ -312,11 +343,41 @@ func TestShare(t *testing.T) {
 	m.shows(t, 15*time.Second, "Nothing was left behind.")
 }
 
+// TestDocker shares past Docker's firewall, with the command crashcart shows.
+func TestDocker(t *testing.T) {
+	t.Parallel()
+	a, b := cable(t)
+	m := laptop(t, a, "", "docker")
+	m.sh(t, "systemctl start docker")
+	port := m.iface(t, portMAC)
+	target := start(t, "target", append(append(live(t, "1500M"), "-device", "virtio-net-pci,netdev=cable,mac="+targetMAC), b...)...)
+	target.ready(t, 2*time.Minute)
+	before := m.state(t)
+	m.crash(t, "share --iface "+port)
+	m.shows(t, 30*time.Second, "now gives out")
+	m.shows(t, 60*time.Second, targetMAC)
+	online := func() error {
+		_, err := target.try("curl -sSf -m 5 -o /dev/null https://archlinux.org")
+		return err
+	}
+	if online() == nil {
+		t.Errorf("Docker doesn't block anything")
+	}
+	t.Logf("share:\n%s\n%s", m.screen(), m.sh(t, "nft list ruleset"))
+	fix := regexp.MustCompile(`(?m)^  sudo iptables .*$`).FindString(m.screen())
+	m.sh(t, fix)
+	eventually(t, 15*time.Second, "the target is online", online)
+	m.sh(t, strings.ReplaceAll(fix, "-I", "-D"))
+	m.keys("C-c")
+	m.shows(t, 15*time.Second, "exit status 0")
+	same(t, m, before)
+}
+
 // TestRealNetwork plugs a port into a network with a DHCP server.
 func TestRealNetwork(t *testing.T) {
 	t.Parallel()
 	a, _ := cable(t)
-	m := laptop(t, a, "")
+	m := laptop(t, a, office, "")
 	lan := m.iface(t, lanMAC)
 	before := m.state(t)
 	m.crash(t, "share --iface "+lan)
@@ -338,17 +399,19 @@ func TestRealNetwork(t *testing.T) {
 // and nothing that would make it send anything.
 func fixed(t *testing.T, m *machine, address string) {
 	t.Helper()
-	m.sh(t, `systemctl stop systemd-networkd.socket systemd-networkd systemd-resolved
+	m.sh(t, `systemctl mask -q --runtime --now systemd-networkd systemd-resolved
 dev=$(basename "$(dirname "$(grep -l `+targetMAC+` /sys/class/net/*/address)")")
 sysctl -qw net.ipv6.conf.$dev.disable_ipv6=1
 ip addr flush dev $dev; ip addr add `+address+` dev $dev; ip link set $dev up
-systemctl start sshd; pgrep -f http.server || (cd /srv; setsid python3 -m http.server 80 >/dev/null 2>&1 &)`)
+systemctl start sshd
+systemctl is-active -q web || systemd-run -q --unit web --working-directory /srv python3 -m http.server 80
+until curl -sf -o /dev/null http://localhost/; do sleep 0.2; done`)
 }
 
 func TestFind(t *testing.T) {
 	t.Parallel()
 	a, b := cable(t)
-	m := laptop(t, a, "")
+	m := laptop(t, a, office, "")
 	port := m.iface(t, portMAC)
 	target := start(t, "target", append(append(live(t, "1500M"), "-device", "virtio-net-pci,netdev=cable,mac="+targetMAC), b...)...)
 	target.ready(t, 2*time.Minute)
@@ -396,7 +459,13 @@ func TestFind(t *testing.T) {
 // firmware returns the options for a bare target that boots from the network.
 func firmware(t *testing.T, uefi bool) []string {
 	if !uefi {
-		return []string{"-boot", "n", "-device", "virtio-net-pci,netdev=cable,mac=" + targetMAC}
+		// QEMU's network ROM is iPXE already, and is served as such. BIOS_ROM
+		// is another one, which asks for a network boot as other BIOSes do.
+		card := "virtio-net-pci,netdev=cable,mac=" + targetMAC
+		if rom := os.Getenv("BIOS_ROM"); rom != "" {
+			card += ",romfile=" + rom
+		}
+		return []string{"-boot", "n", "-device", card}
 	}
 	vars, err := os.ReadFile(ovmf("OVMF_VARS.4m.fd"))
 	if err != nil {
@@ -418,7 +487,7 @@ func TestBootBIOS(t *testing.T) { t.Parallel(); testBoot(t, false) }
 
 func testBoot(t *testing.T, uefi bool) {
 	a, b := cable(t)
-	m := laptop(t, a, "")
+	m := laptop(t, a, office, "")
 	port := m.iface(t, portMAC)
 	before := m.state(t)
 	m.crash(t, "boot --iface "+port+" /mnt/iso/"+filepath.Base(arch(t).iso))
@@ -427,12 +496,51 @@ func testBoot(t *testing.T, uefi bool) {
 		t.Errorf("the drop-in is still there: %s", out)
 	}
 	target := start(t, "target", append(append([]string{"-m", env("TARGET_MEMORY", "4G")}, firmware(t, uefi)...), b...)...)
+	// Real network cards drop the link whenever another driver takes over. A
+	// virtual one doesn't, so the UEFI test does it.
+	flap := func(down time.Duration) {
+		t.Helper()
+		losses := func() int { return strings.Count(m.screen(), "The link was lost") }
+		before := losses()
+		for _, m := range []*machine{m, target} {
+			m.monitor(t, "set_link cable off")
+		}
+		eventually(t, 5*time.Second, "crashcart notices the link is gone", func() error {
+			if losses() == before {
+				return errors.New(m.screen())
+			}
+			return nil
+		})
+		time.Sleep(down)
+		for _, m := range []*machine{m, target} {
+			m.monitor(t, "set_link cable on")
+		}
+	}
 	if uefi {
 		m.shows(t, 90*time.Second, "asks to boot from the network: UEFI.")
+		target.serial(t, time.Minute, "iPXE initialising devices")
+		flap(2 * time.Second)
+	} else if os.Getenv("BIOS_ROM") != "" {
+		m.shows(t, 90*time.Second, "asks to boot from the network: BIOS.")
 	}
 	m.shows(t, 90*time.Second, "iPXE is loaded")
 	m.shows(t, 60*time.Second, "loading the initramfs")
+	if uefi {
+		target.serial(t, time.Minute, "initramfs-linux.img... ok")
+		time.Sleep(time.Second)
+		flap(3 * time.Second)
+	}
 	m.shows(t, 2*time.Minute, "loading the ISO's root filesystem")
+	if uefi {
+		eventually(t, 3*time.Minute, "the root filesystem is loaded", func() error {
+			if s := m.screen(); strings.Contains(s, "% of") {
+				return fmt.Errorf("it shows\n%s", s)
+			}
+			return nil
+		})
+		time.Sleep(2 * time.Second)
+		flap(3 * time.Second)
+	}
 	m.shows(t, 4*time.Minute, "the Arch ISO is up")
 	m.shows(t, time.Minute, "downloading arcus-install")
 	target.ready(t, time.Minute)
