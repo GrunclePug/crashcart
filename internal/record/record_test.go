@@ -53,7 +53,7 @@ func recording(t *testing.T) []byte {
 	if opened != 0 {
 		t.Error("the file is there before the port is")
 	}
-	r.Port("eth0", "r8169 at 1000 Mb/s")
+	r.Port("eth0", "r8169")
 	discover := ft.Asks()
 	r.Frame(discover, false)
 	r.Say("two\nlines %d", 7)

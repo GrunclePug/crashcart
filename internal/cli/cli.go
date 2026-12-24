@@ -179,7 +179,7 @@ func newConn(u *ui, p port.Port, f *os.File) (*packet.Conn, error) {
 		f.Close()
 		return nil, err
 	}
-	u.rec.Port(p.Name, fmt.Sprintf("%s at %d Mb/s", p.Driver(), p.Speed()))
+	u.rec.Port(p.Name, p.Driver())
 	c.Recorder = u.rec
 	return c, nil
 }
