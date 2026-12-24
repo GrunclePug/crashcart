@@ -154,6 +154,17 @@ func (t Table) Networks(dev string) (subnets []netip.Prefix, gateways []netip.Ad
 	return subnets, gateways
 }
 
+// On returns the subnets the laptop has an address in over dev.
+func (t Table) On(dev string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, r := range t {
+		if r.Dev == dev && r.Link && r.Dst.Bits() > catchAll {
+			out = append(out, r.Dst)
+		}
+	}
+	return out
+}
+
 // physical is replaced by tests.
 var physical = func(dev string) bool {
 	if dev == "" || strings.Contains(dev, "/") {

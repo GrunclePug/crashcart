@@ -278,17 +278,19 @@ var services = []struct {
 	how  func(a netip.Addr) string
 }{
 	{22, func(a netip.Addr) string { return "ssh <user>@" + a.String() }},
-	{80, func(a netip.Addr) string { return "http://" + host(a) + "/" }},
-	{443, func(a netip.Addr) string { return "https://" + host(a) + "/" }},
-	{8006, func(a netip.Addr) string { return "https://" + host(a) + ":8006/  (Proxmox VE)" }},
-	{8443, func(a netip.Addr) string { return "https://" + host(a) + ":8443/" }},
+	{80, func(a netip.Addr) string { return web("http", a, "") }},
+	{443, func(a netip.Addr) string { return web("https", a, "") }},
+	{8006, func(a netip.Addr) string { return web("https", a, ":8006") + "  (Proxmox VE)" }},
+	{8443, func(a netip.Addr) string { return web("https", a, ":8443") }},
 }
 
-func host(a netip.Addr) string {
-	if a.Is6() {
-		return "[" + a.String() + "]"
+// web returns how to open a web page. Browsers refuse IPv6 addresses that need
+// a port of the laptop's.
+func web(scheme string, a netip.Addr, port string) string {
+	if zone := a.Zone(); zone != "" {
+		return fmt.Sprintf("curl -gk '%s://[%s%%25%s]%s/'", scheme, a.WithZone(""), zone, port)
 	}
-	return a.String()
+	return fmt.Sprintf("%s://%s%s/", scheme, a, port)
 }
 
 // reach tries the usual ports and prints how to get in.

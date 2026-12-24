@@ -62,6 +62,9 @@ func TestNetworks(t *testing.T) {
 		!slices.Equal(gateways, []netip.Addr{netip.MustParseAddr("192.168.1.1")}) {
 		t.Errorf("got %v, %v", subnets, gateways)
 	}
+	if got := routes.On("eth0"); !slices.Equal(got, []netip.Prefix{netip.MustParsePrefix("10.42.3.0/24")}) {
+		t.Errorf("on eth0: %v", got)
+	}
 	if dev, ok := routes.Internet("eth0"); !ok || dev != "wlan0" {
 		t.Errorf("internet through %q, %v", dev, ok)
 	}

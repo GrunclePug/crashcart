@@ -40,7 +40,7 @@ func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, s.end(ctx)) }()
-	address, err := pickAddress(ctx, u, p)
+	address, had, err := pickAddress(ctx, u, p)
 	if err != nil {
 		return err
 	}
@@ -83,7 +83,7 @@ func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
 	u.say("Turn the target on and have it boot from the network (PXE), with Secure Boot off.")
 	seen := newClients(u, address)
 	ready := false
-	session := serving(u, p, conn, address, seen, func(ctx context.Context) error {
+	session := serving(u, p, conn, address, had, seen, func(ctx context.Context) error {
 		// dnsmasq reads the settings once, when it starts. That it has TFTP
 		// open shows that it did.
 		if err := root.Write(); err != nil {

@@ -222,6 +222,23 @@ func TestVerify(t *testing.T) {
 	if _, err := verifyWith(context.Background(), file, file+".sig", ring, revoked); err == nil {
 		t.Error("changed data was accepted")
 	}
+
+	// The same key, revoked by its owner.
+	write(t, file, "data")
+	certs, _ := filepath.Glob(filepath.Join(home, "openpgp-revocs.d", "*.rev"))
+	if len(certs) != 1 {
+		t.Fatalf("revocation certificates: %q", certs)
+	}
+	b, err := os.ReadFile(certs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, certs[0], strings.Replace(string(b), ":-----BEGIN", "-----BEGIN", 1))
+	gpg("--import", certs[0])
+	write(t, ring, gpg("--armor", "--export"))
+	if _, err := verifyWith(context.Background(), file, file+".sig", ring, revoked); err == nil || !strings.Contains(err.Error(), "no valid key") {
+		t.Errorf("key revoked by its owner: %v", err)
+	}
 }
 
 func TestArcus(t *testing.T) {

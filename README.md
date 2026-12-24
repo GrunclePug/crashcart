@@ -69,7 +69,7 @@ Two DHCP servers on one network break it for everyone. So `share` and `boot` fir
 
 * a DHCP server answers on it, or a router announces an IPv6 network,
 * a switch announces itself (LLDP, CDP or spanning tree) or asks for a login (802.1X), or a device announces itself without saying what it is, as many switches do, or
-* the gateway of a network the laptop is already on is there, or several machines from that network. A single one is fine: a machine often keeps the address it had.
+* the gateway of a network the laptop is already on is there, or several machines from such a network or from the one the port itself is set up for. A single one is fine: a machine often keeps the address it had.
 
 A machine with an LLDP service of its own can look like a switch, if it has a network bridge for virtual machines or containers. End that service on it first.
 
@@ -80,6 +80,8 @@ No check is perfect: a network that stays silent for that long looks like an emp
 ## Sharing
 
 NetworkManager does the work with its shared mode: DHCP and DNS from its own dnsmasq, and NAT. The subnet is one that nothing on the laptop uses, VPNs included.
+
+The machine on the cable can reach what the laptop can: the internet, your Wi-Fi network, and services that listen on the laptop itself. So don't use `share` or `boot` for a machine you don't trust with that.
 
 NetworkManager remembers the machines it gave an address in `/var/lib/NetworkManager/dnsmasq-<port>.leases`. That file is the one thing that stays.
 

@@ -312,7 +312,7 @@ func verifyWith(ctx context.Context, file, sig, keyring, revoked string) (string
 		return "", fmt.Errorf("the signature is not good: %w\n%s", err, strings.TrimSpace(stderr.String()))
 	}
 	signer, key := parseStatus(string(out))
-	if key == "" {
+	if key == "" || signer == "" { // gpgv doesn't fail for an expired or revoked key
 		return "", errors.New("the signature is not good: gpgv named no valid key")
 	}
 	// pacman keeps revocations in a list of its own.

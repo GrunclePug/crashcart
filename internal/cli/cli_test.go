@@ -151,7 +151,7 @@ func TestNewLink(t *testing.T) {
 	var b bytes.Buffer
 	u := &ui{out: &b, live: true}
 	c := newClients(u, netip.MustParsePrefix("10.42.0.1/24"))
-	s := serving(u, port.Port{Name: "lo"}, nil, netip.MustParsePrefix("10.42.0.1/24"), c, nil)
+	s := serving(u, port.Port{Name: "lo"}, nil, netip.MustParsePrefix("10.42.0.1/24"), nil, c, nil)
 	ack := ft.Offer(1, ft.Machine)
 	ack = bytes.Replace(ack, []byte{53, 1, frame.DHCPOffer}, []byte{53, 1, frame.DHCPAck}, 1)
 	ack = bytes.Replace(ack, []byte{192, 0, 2, 77}, []byte{10, 42, 0, 77}, 1)
@@ -318,6 +318,17 @@ func TestVitals(t *testing.T) {
 	got := nameservers("# x\nnameserver 192.0.2.53\nnameserver fe80::1%wlan0\nsearch lan\nnameserver\n")
 	if len(got) != 2 || got[0] != netip.MustParseAddr("192.0.2.53") {
 		t.Errorf("nameservers %v", got)
+	}
+}
+
+func TestWeb(t *testing.T) {
+	for a, want := range map[string]string{
+		"192.0.2.5":    "https://192.0.2.5:8443/",
+		"fe80::5%eth0": "curl -gk 'https://[fe80::5%25eth0]:8443/'",
+	} {
+		if got := web("https", netip.MustParseAddr(a), ":8443"); got != want {
+			t.Errorf("got %s, want %s", got, want)
+		}
 	}
 }
 

@@ -34,7 +34,7 @@ func share(ctx context.Context, u *ui, iface string, _ []string) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, s.end(ctx)) }()
-	address, err := pickAddress(ctx, u, p)
+	address, had, err := pickAddress(ctx, u, p)
 	if err != nil {
 		return err
 	}
@@ -49,7 +49,7 @@ func share(ctx context.Context, u *ui, iface string, _ []string) (err error) {
 	}
 	defer conn.Close()
 
-	return serving(u, p, conn, address, newClients(u, address), func(ctx context.Context) error {
+	return serving(u, p, conn, address, had, newClients(u, address), func(ctx context.Context) error {
 		if err := shareWith(ctx, p, address); err != nil {
 			return err
 		}
@@ -58,14 +58,15 @@ func share(ctx context.Context, u *ui, iface string, _ []string) (err error) {
 }
 
 // pickAddress picks the laptop's address on the cable, in a subnet of its own.
-func pickAddress(ctx context.Context, u *ui, p port.Port) (netip.Prefix, error) {
+// It also returns the networks the port was set up for until now.
+func pickAddress(ctx context.Context, u *ui, p port.Port) (address netip.Prefix, had []netip.Prefix, err error) {
 	routes, err := route.Load(ctx)
 	if err != nil {
-		return netip.Prefix{}, err
+		return address, nil, err
 	}
 	if _, ok := routes.Internet(p.Name); !ok {
 		if routes.Default(p.Name) {
-			return netip.Prefix{}, fmt.Errorf("%s is what connects this laptop to the internet", p.Name)
+			return address, nil, fmt.Errorf("%s is what connects this laptop to the internet", p.Name)
 		}
 		u.say("This laptop has no internet connection to share: the machine will get an address, and nothing else.")
 	} else {
@@ -73,9 +74,9 @@ func pickAddress(ctx context.Context, u *ui, p port.Port) (netip.Prefix, error) 
 	}
 	subnet, err := routes.FreeSubnet(p.Name)
 	if err != nil {
-		return netip.Prefix{}, err
+		return address, nil, err
 	}
-	return netip.PrefixFrom(subnet.Addr().Next(), subnet.Bits()), nil
+	return netip.PrefixFrom(subnet.Addr().Next(), subnet.Bits()), routes.On(p.Name), nil
 }
 
 // shareWith starts sharing, unless the subnet picked earlier has been taken
@@ -92,10 +93,10 @@ func shareWith(ctx context.Context, p port.Port, address netip.Prefix) error {
 }
 
 // serving returns a session that tells the user what it does.
-func serving(u *ui, p port.Port, conn *packet.Conn, address netip.Prefix, seen *clients, up func(context.Context) error) *serve.Session {
+func serving(u *ui, p port.Port, conn *packet.Conn, address netip.Prefix, had []netip.Prefix, seen *clients, up func(context.Context) error) *serve.Session {
 	return &serve.Session{
 		Conn: conn, Own: p.MAC, Window: serve.Window, Link: p.Link,
-		Guard: func(ctx context.Context) (guard.Guard, error) { return newGuard(ctx, p) },
+		Guard: func(ctx context.Context) (guard.Guard, error) { return newGuard(ctx, p, had) },
 		Up:    up,
 		Down: func(ctx context.Context) error {
 			_, err := nm.Remove(ctx)
@@ -124,14 +125,16 @@ func serving(u *ui, p port.Port, conn *packet.Conn, address netip.Prefix, seen *
 	}
 }
 
-// newGuard learns which networks the laptop is on now.
-func newGuard(ctx context.Context, p port.Port) (guard.Guard, error) {
+// newGuard learns which networks the laptop is on now. had are those the port
+// itself was set up for.
+func newGuard(ctx context.Context, p port.Port, had []netip.Prefix) (guard.Guard, error) {
 	routes, err := route.Load(ctx)
 	if err != nil {
 		return guard.Guard{}, err
 	}
 	var g guard.Guard
 	g.Subnets, g.Gateways = routes.Networks(p.Name)
+	g.Subnets = append(g.Subnets, had...)
 	g.MACs, err = route.GatewayMACs(ctx, g.Gateways, p.Name)
 	return g, err
 }
