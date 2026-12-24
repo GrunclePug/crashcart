@@ -28,7 +28,10 @@ Commands:
   share         give the machine on the cable internet through this laptop
   find          find a device whose address you don't know, and reach it
   where         show the switch, port and VLAN the cable leads to
-  boot [iso]    boot the Arch ISO on a bare machine and start arcus-install
+  boot [what]   boot a machine from the network: 'arch' for the Arch ISO with
+                arcus-install, which is the default, 'memtest' for a memory
+                test, 'debian' for Debian's installer, or the path of an Arch
+                ISO you have
   shell [command]
                 log in to the machine that boot started, or run a command there
   fetch         download now what boot needs, for when there is no internet

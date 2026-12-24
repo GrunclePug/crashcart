@@ -26,8 +26,11 @@ var (
 	bsdtar  = tool{program("bsdtar"), "libarchive", "libarchive-tools"}
 	gpgv    = tool{program("gpgv"), "gnupg", "gpgv"}
 	keyring = tool{func() bool { _, err := netboot.Keyring(); return err == nil }, "archlinux-keyring", "archlinux-keyring"}
-	ssh     = tool{program("ssh-keygen"), "openssh", "openssh-client"}
-	ipxe    = tool{func() bool { _, err := rootside.FindIPXE(); return err == nil }, "ipxe", "ipxe"}
+	// On Debian it is always there.
+	debianKeyring = tool{netboot.HasDebianKeyring, "debian-archive-keyring", "debian-archive-keyring"}
+
+	ssh  = tool{program("ssh-keygen"), "openssh", "openssh-client"}
+	ipxe = tool{func() bool { _, err := rootside.FindIPXE(); return err == nil }, "ipxe", "ipxe"}
 )
 
 // firewall is what NetworkManager does the NAT with. On Ubuntu it is set to use
@@ -39,10 +42,10 @@ func firewall() tool {
 	return tool{program("nft", "iptables"), "nftables", "nftables"}
 }
 
-// bootTools is what boot uses.
-func bootTools() []tool {
-	return []tool{sudo, nmcli, ip, dnsmasq, firewall(), bsdtar, gpgv, keyring, ipxe, ssh}
-}
+// servingTools is what boot uses whatever it boots, and isoTools what the Arch
+// ISO takes besides.
+func servingTools() []tool { return []tool{sudo, nmcli, ip, dnsmasq, firewall(), ipxe} }
+func isoTools() []tool     { return []tool{bsdtar, gpgv, keyring} }
 
 // program looks for one of the programs, also where only root's PATH leads on
 // Debian.

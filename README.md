@@ -4,15 +4,15 @@ Turns a laptop's Ethernet port into a repair kit for machines with no screen or 
 
 ## Overview
 
-Plug a cable from your laptop into a machine that needs help, and crashcart gives it internet, finds its address, or boots the Arch ISO on it. Plugged into a wall socket or a switch instead, it tells you where that cable leads. It is for anyone who looks after servers, routers and small boards with a laptop, and ships as a single static binary for Arch Linux, Debian and Ubuntu.
+Plug a cable from your laptop into a machine that needs help, and crashcart gives it internet, finds its address, or boots the Arch ISO, a memory test or Debian's installer on it. Plugged into a wall socket or a switch instead, it tells you where that cable leads. It is for anyone who looks after servers, routers and small boards with a laptop, and ships as a single static binary for Arch Linux, Debian and Ubuntu.
 
 ## Features
 
 * **Share**: gives the machine on the cable internet through the laptop's Wi-Fi, and shows the address it got.
 * **Find**: finds a device whose address nobody remembers, puts the laptop on its network, and shows how to reach its web page or SSH.
 * **Where**: shows the switch, port and VLAN behind a cable, and whether a DHCP server answers there.
-* **Boot**: network-boots the Arch ISO on a machine without a USB stick and opens the [`arcus`](https://github.com/grunclepug/arcus) installer on its screen.
-* **Shell**: logs in to the machine it booted over SSH, so that one without a screen can be repaired too.
+* **Boot**: starts a machine from the network, without a USB stick: the Arch ISO with the [`arcus`](https://github.com/grunclepug/arcus) installer, a memory test, or Debian's installer.
+* **Shell**: logs in to the Arch ISO it booted over SSH, so that a machine without a screen can be repaired too.
 * **Works offline**: `crashcart fetch` downloads what `boot` needs ahead of time.
 * **Never serves a real network**: checks every cable before it gives out addresses, keeps watching while it does, and has no option to skip that.
 * **Leaves nothing behind**: uses one NetworkManager profile that only exists in memory, and puts the port back when it ends.
@@ -33,7 +33,10 @@ Plug a cable from your laptop into a machine that needs help, and crashcart give
 |---|------|-------------------|
 | Every command | `networkmanager iproute2 sudo` | `network-manager iproute2 sudo` |
 | Also `share` and `boot` | `dnsmasq nftables` | `dnsmasq-base`, and `nftables` on Debian or `iptables` on Ubuntu |
-| Also `boot` and `fetch` | `ipxe libarchive gnupg archlinux-keyring openssh` | `ipxe libarchive-tools gpgv archlinux-keyring openssh-client` |
+| Also `boot` and `fetch` | `ipxe` | `ipxe` |
+| Also `boot` with the Arch ISO or the memory test, and `fetch` | `libarchive gnupg archlinux-keyring` | `libarchive-tools gpgv archlinux-keyring` |
+| Also `boot` with the Arch ISO, `shell` and `fetch` | `openssh` | `openssh-client` |
+| Also `boot debian` | `gnupg debian-archive-keyring` | `gpgv debian-archive-keyring` |
 
 Desktops come with most of these, and crashcart names any that is missing when it needs it. Nothing has to be enabled: NetworkManager starts dnsmasq itself. On Debian and Ubuntu, `dnsmasq-base` is all it takes; the `dnsmasq` package adds a DNS server that runs all the time. On Debian 13 and Ubuntu 24.04, `ipxe` also brings `grub-ipxe`, which adds iPXE to the laptop's own boot menu.
 
@@ -76,7 +79,9 @@ crashcart share                # give the machine on the cable internet
 crashcart find                 # find a device whose address you don't know
 crashcart where                # show the switch, port and VLAN of a cable
 crashcart boot                 # boot the current Arch ISO on a bare machine
-crashcart boot archlinux.iso   # the same with an ISO you have
+crashcart boot memtest         # test the machine's memory
+crashcart boot debian          # start Debian's installer
+crashcart boot archlinux.iso   # boot an Arch ISO you have
 crashcart shell                # log in to the machine that boot started
 crashcart shell lsblk          # or run one command there
 crashcart fetch                # download now what boot needs later
@@ -92,7 +97,7 @@ There is no configuration file.
 | Variable | Flag | Default | Description |
 |----------|------|---------|-------------|
 | | `--iface` | the only wired port | The port to use, for a laptop with more than one |
-| `XDG_CACHE_HOME` | | `~/.cache` | `boot` keeps the ISO's files and `arcus` in `crashcart/` there (about 1.4 GB) |
+| `XDG_CACHE_HOME` | | `~/.cache` | `boot` keeps what it downloads in `crashcart/` there (about 1.4 GB) |
 | `XDG_STATE_HOME` | | `~/.local/state` | `crashcart/` there has recordings of the last sessions, and while one runs, what was on the port before and the SSH key for `shell` |
 
 ## When it refuses
@@ -131,20 +136,22 @@ A device that asks for an address has none to find: `share` gives it one.
 
 ## Network boot
 
-`boot` downloads the current ISO from an Arch mirror once, checks its signature against Arch's keyring, and keeps the files. Later runs work without a connection, and `crashcart fetch` does the download on its own, before you go somewhere without internet. An ISO you name yourself is checked if its `.sig` is next to it.
+| | Boots | Needs |
+|---|-------|-------|
+| `boot` | The current Arch ISO, up to the first screen of the `arcus` installer | 3 GB of RAM, because the whole ISO is loaded into it |
+| `boot <file>` | An Arch ISO you have | The same |
+| `boot memtest` | Memtest86+, from the Arch ISO | |
+| `boot debian` | The installer of Debian's stable release | 1 GB of RAM, and internet on the laptop, because the installer downloads the system |
 
-The target needs
+Whatever it is, the target needs an x86-64 processor, network boot (PXE) turned on in its firmware, BIOS or UEFI, and Secure Boot off.
 
-* an x86-64 processor,
-* network boot (PXE) turned on in its firmware, BIOS or UEFI,
-* Secure Boot off,
-* at least 3 GB of RAM, because the whole ISO is loaded into it.
+Nothing is written to a disk until you confirm it in the installer, on the target's own screen.
 
-It ends at the installer's first screen. Nothing is written to a disk until you confirm it there, on the target.
+crashcart downloads each of these once, checks its signature against Arch's or Debian's keyring, and keeps it until there is a newer one. Without a connection it uses what it has. `crashcart fetch` downloads the Arch ISO, `arcus` and the memory test on its own, before you go somewhere without internet. An ISO you name yourself is checked if its `.sig` is next to it.
 
 ### Shell
 
-The target needs no screen or keyboard for repairs. Once `boot` says it is ready, this logs in to it as root, from another terminal on the laptop:
+The Arch ISO needs no screen or keyboard on the target. Once `boot` says it is ready, this logs in to it as root, from another terminal on the laptop:
 
 ```sh
 crashcart shell

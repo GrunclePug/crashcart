@@ -66,6 +66,10 @@ func start(t *testing.T, name string, args ...string) *machine {
 			t.Logf("%s: qemu: %s", name, stderr.String())
 		}
 	})
+	eventually(t, 10*time.Second, "QEMU has its monitor open", func() error {
+		_, err := os.Stat(m.dir + "/monitor")
+		return err
+	})
 	return m
 }
 

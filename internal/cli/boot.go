@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/grunclepug/rig/xdg"
@@ -22,15 +23,16 @@ import (
 
 // boot is 'crashcart boot'.
 func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
-	if err := needs(bootTools()...); err != nil {
+	what := "arch"
+	if len(args) > 0 {
+		what = args[0]
+	}
+	from, err := pickSource(what)
+	if err != nil { // before asking for a password
 		return err
 	}
-	if len(args) > 0 { // before asking for a password
-		if info, err := os.Stat(args[0]); err != nil {
-			return err
-		} else if !info.Mode().IsRegular() {
-			return fmt.Errorf("%s is not a file", args[0])
-		}
+	if err := needs(append(servingTools(), from.tools...)...); err != nil {
+		return err
 	}
 	p, err := port.Pick(iface)
 	if err != nil {
@@ -65,33 +67,18 @@ func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
 	}
 	defer conn.Close()
 
-	iso, arcus, remove, err := bootFiles(ctx, u, args)
+	f, err := fetcher(u)
 	if err != nil {
 		return err
 	}
-	defer remove()
-	dir, err := shellDir()
+	image, remove, err := from.get(ctx, u, f, address)
+	u.doing("")
 	if err != nil {
 		return err
 	}
-	way, err := shell.New(ctx, dir)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, way.Close()) }()
+	defer func() { err = errors.Join(err, remove()) }()
 	stages := &stages{u: u, seen: map[string]bool{}}
-	files := netboot.Boot{ISO: iso, Arcus: arcus, Key: way.Key, Report: stages.report,
-		HostKey: func(machine netip.Addr, key string) error {
-			if !address.Contains(machine) {
-				return fmt.Errorf("%s isn't on the cable", machine)
-			}
-			if err := way.Open(machine, key); err != nil {
-				return err
-			}
-			u.say("%s: ready for 'crashcart shell' in another terminal", machine)
-			return nil
-		}}
-	handler, err := files.Handler(base)
+	handler, err := image.Handler(base, stages.report)
 	if err != nil {
 		return err
 	}
@@ -137,27 +124,96 @@ func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
 	return err
 }
 
-// bootFiles gets the files to serve. arcus is empty if there is no way to get
-// it. remove deletes those that aren't kept.
-func bootFiles(ctx context.Context, u *ui, args []string) (iso, arcus string, remove func(), err error) {
-	f, err := fetcher(u)
-	if err != nil {
-		return "", "", nil, err
+// source is where something to boot comes from.
+type source struct {
+	tools []tool
+	// get returns the image, for machines on the cable. remove deletes what
+	// isn't kept.
+	get func(ctx context.Context, u *ui, f *netboot.Fetcher, cable netip.Prefix) (image *netboot.Image, remove func() error, err error)
+}
+
+// pickSource returns the one the user named: one of these, or an ISO.
+func pickSource(what string) (source, error) {
+	switch what {
+	case "arch":
+		return source{append(isoTools(), ssh), func(ctx context.Context, u *ui, f *netboot.Fetcher, cable netip.Prefix) (*netboot.Image, func() error, error) {
+			return archImage(ctx, u, f, cable, "")
+		}}, nil
+	case "memtest":
+		return source{isoTools(), func(ctx context.Context, u *ui, f *netboot.Fetcher, cable netip.Prefix) (*netboot.Image, func() error, error) {
+			iso, err := f.ISO(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			image, err := netboot.Memtest(iso)
+			return image, nothing, err
+		}}, nil
+	case "debian":
+		return source{[]tool{gpgv, debianKeyring}, func(ctx context.Context, u *ui, f *netboot.Fetcher, cable netip.Prefix) (*netboot.Image, func() error, error) {
+			dir, err := f.Debian(ctx)
+			return netboot.Debian(dir), nothing, err
+		}}, nil
 	}
-	defer u.doing("")
-	if arcus, err = f.Arcus(ctx); err != nil {
+	info, err := os.Stat(what)
+	if errors.Is(err, os.ErrNotExist) {
+		return source{}, usageError{fmt.Errorf("boot: %q is not arch, memtest, debian or the path of an ISO", what)}
+	}
+	if err != nil {
+		return source{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return source{}, fmt.Errorf("%s is not a file", what)
+	}
+	return source{append(isoTools(), ssh), func(ctx context.Context, u *ui, f *netboot.Fetcher, cable netip.Prefix) (*netboot.Image, func() error, error) {
+		return archImage(ctx, u, f, cable, what)
+	}}, nil
+}
+
+func nothing() error { return nil }
+
+// archImage gets the Arch ISO, or takes the one given, and makes a key for a
+// shell on the machine.
+func archImage(ctx context.Context, u *ui, f *netboot.Fetcher, cable netip.Prefix, given string) (image *netboot.Image, remove func() error, err error) {
+	arcus, err := f.Arcus(ctx)
+	if err != nil {
 		if ctx.Err() != nil {
-			return "", "", nil, err
+			return nil, nil, err
 		}
 		u.say("Can't %v. The target boots without arcus-install.", err)
 	}
-	remove = func() {}
-	if len(args) > 0 {
-		iso, remove, err = f.GivenISO(ctx, args[0])
+	iso, removeISO := "", func() {}
+	if given != "" {
+		iso, removeISO, err = f.GivenISO(ctx, given)
 	} else {
 		iso, err = f.ISO(ctx)
 	}
-	return iso, arcus, remove, err
+	if err != nil {
+		return nil, nil, err
+	}
+	dir, err := shellDir()
+	if err != nil {
+		removeISO()
+		return nil, nil, err
+	}
+	way, err := shell.New(ctx, dir)
+	if err != nil {
+		removeISO()
+		return nil, nil, err
+	}
+	remove = func() error {
+		removeISO()
+		return way.Close()
+	}
+	return netboot.Arch(iso, arcus, way.Key, func(machine netip.Addr, key string) error {
+		if !cable.Contains(machine) {
+			return fmt.Errorf("%s isn't on the cable", machine)
+		}
+		if err := way.Open(machine, key); err != nil {
+			return err
+		}
+		u.say("%s: ready for 'crashcart shell' in another terminal", machine)
+		return nil
+	}), remove, nil
 }
 
 func fetcher(u *ui) (*netboot.Fetcher, error) {
@@ -166,7 +222,8 @@ func fetcher(u *ui) (*netboot.Fetcher, error) {
 		return nil, err
 	}
 	return &netboot.Fetcher{
-		Dir: cache, Mirror: netboot.Mirror, Release: netboot.ArcusRelease, Client: netboot.NewClient(), Say: u.say,
+		Dir: cache, Mirror: netboot.Mirror, DebianMirror: netboot.DebianMirror, Release: netboot.ArcusRelease,
+		Client: netboot.NewClient(), Say: u.say,
 		Progress: func(what string, done, total int64) {
 			switch {
 			case total > 0:
@@ -180,9 +237,10 @@ func fetcher(u *ui) (*netboot.Fetcher, error) {
 	}, nil
 }
 
-// fetch is 'crashcart fetch': everything boot downloads, ahead of time.
+// fetch is 'crashcart fetch': what boot downloads for the Arch ISO and the memory
+// test, ahead of time. Debian's installer is of no use without internet.
 func fetch(ctx context.Context, u *ui, _ string, _ []string) error {
-	if err := needs(bootTools()...); err != nil { // while there is internet to get them
+	if err := needs(slices.Concat(servingTools(), isoTools(), []tool{ssh})...); err != nil { // while there is internet to get them
 		return err
 	}
 	lock, _, err := takeLock()

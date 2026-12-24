@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -39,61 +38,41 @@ func Listen(ctx context.Context, iface string, address netip.Addr) (net.Listener
 type Stage struct {
 	Client netip.Addr
 	What   string // empty for files that aren't a step of their own
-	Done   int64  // bytes sent so far, for the root filesystem
+	Done   int64  // bytes sent so far, for a long one
 	Total  int64
 }
 
-// Boot is what a machine on the cable boots.
-type Boot struct {
-	ISO     string // a directory from a Fetcher
-	Arcus   string // the same, empty to do without
-	Key     string // the SSH key that gets into the machine
-	Report  func(Stage)
-	HostKey func(machine netip.Addr, key string) error // the machine's SSH server is up, with this key
-}
-
-// Handler serves that, and nothing else. base is its own address as the target
-// sees it.
-func (b *Boot) Handler(base netip.AddrPort) (http.Handler, error) {
-	signed := exists(filepath.Join(b.ISO, rootSigFile))
+// Handler serves an image, and nothing else. base is its own address as the
+// target sees it.
+func (i *Image) Handler(base netip.AddrPort, report func(Stage)) (http.Handler, error) {
 	mux := http.NewServeMux()
 	text := func(name, body, what string) {
 		mux.HandleFunc("GET /"+name, func(w http.ResponseWriter, r *http.Request) {
-			b.Report(Stage{Client: client(r), What: what})
+			report(Stage{Client: client(r), What: what})
 			w.Header().Set("Content-Type", "text/plain")
-			io.WriteString(w, body)
+			io.WriteString(w, strings.ReplaceAll(body, "@BASE@", "http://"+base.String()))
 		})
 	}
-	text("boot.ipxe", ipxeScript(base, signed), "iPXE is loaded")
-	text("start.sh", startScript(base, b.Key, b.Arcus != ""), "the Arch ISO is up")
-	mux.HandleFunc("PUT /hostkey", func(w http.ResponseWriter, r *http.Request) {
-		key, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<10))
-		if err == nil {
-			err = b.HostKey(client(r), string(key))
-		}
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-		}
-	})
-
-	files := map[string]struct{ path, what string }{
-		kernelFile:    {filepath.Join(b.ISO, kernelFile), "loading the kernel"},
-		initramfsFile: {filepath.Join(b.ISO, initramfsFile), "loading the initramfs"},
-		rootFile:      {filepath.Join(b.ISO, rootFile), "Linux is up; loading the ISO's root filesystem"},
+	text("boot.ipxe", i.ipxe, "iPXE is loaded")
+	if i.start != "" {
+		text("start.sh", i.start, "the Arch ISO is up")
 	}
-	if signed {
-		files[rootSigFile] = struct{ path, what string }{filepath.Join(b.ISO, rootSigFile), ""}
+	if i.hostKey != nil {
+		mux.HandleFunc("PUT /hostkey", func(w http.ResponseWriter, r *http.Request) {
+			key, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<10))
+			if err == nil {
+				err = i.hostKey(client(r), string(key))
+			}
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+			}
+		})
 	}
-	if b.Arcus != "" {
-		files["arcus-install"] = struct{ path, what string }{filepath.Join(b.Arcus, "arcus-install"),
-			"downloading arcus-install; it starts on the target's screen"}
-		files["arcus"] = struct{ path, what string }{filepath.Join(b.Arcus, "arcus"), ""}
-	}
-	for name, f := range files {
+	for _, f := range i.files {
 		if !exists(f.path) {
 			return nil, fmt.Errorf("%s is missing", f.path)
 		}
-		mux.HandleFunc("GET /"+name, func(w http.ResponseWriter, r *http.Request) {
+		mux.HandleFunc("GET /"+f.name, func(w http.ResponseWriter, r *http.Request) {
 			file, err := os.Open(f.path)
 			if err != nil {
 				http.Error(w, "unavailable", http.StatusInternalServerError)
@@ -107,13 +86,13 @@ func (b *Boot) Handler(base netip.AddrPort) (http.Handler, error) {
 			}
 			stage := Stage{Client: client(r), What: f.what}
 			// archiso first asks for one byte of it, to see if it is there.
-			if name == rootFile && r.Method == http.MethodGet && r.Header.Get("Range") == "" {
-				b.Report(stage)
-				progress := func(n int64) { b.Report(Stage{Client: stage.Client, Done: n, Total: info.Size()}) }
+			if f.long && r.Method == http.MethodGet && r.Header.Get("Range") == "" {
+				report(stage)
+				progress := func(n int64) { report(Stage{Client: stage.Client, Done: n, Total: info.Size()}) }
 				w = &meter{ResponseWriter: w, report: progress}
 				defer progress(info.Size()) // it's over, even if the target gave up
-			} else if name != rootFile {
-				b.Report(stage)
+			} else if !f.long {
+				report(stage)
 			}
 			w.Header().Set("Content-Type", "application/octet-stream")
 			http.ServeContent(w, r, "", info.ModTime(), file)
@@ -155,57 +134,4 @@ func Serve(ctx context.Context, l net.Listener, h http.Handler) error {
 		return fmt.Errorf("serve the boot files: %w", err)
 	}
 	return nil
-}
-
-// ipxeScript boots the ISO's kernel. BOOTIF makes archiso use the port the
-// machine booted from. The kernel checks the root filesystem's signature with
-// the certificate in the initramfs, if the ISO has one.
-func ipxeScript(base netip.AddrPort, signed bool) string {
-	verify := ""
-	if signed {
-		verify = " cms_verify=y"
-	}
-	return strings.NewReplacer("BASE", "http://"+base.String(), "VERIFY", verify,
-		"KERNEL", kernelFile, "INITRAMFS", initramfsFile).Replace(`#!ipxe
-echo crashcart: loading the Arch ISO
-kernel BASE/KERNEL initrd=initramfs-linux.img archisobasedir=arch archiso_http_srv=BASE/ ip=dhcp BOOTIF=01-${netX/mac:hexhyp}VERIFY script=BASE/start.sh || goto failed
-initrd BASE/INITRAMFS || goto failed
-boot || goto failed
-:failed
-echo crashcart: this didn't work. Press a key for a shell.
-prompt
-shell
-`)
-}
-
-// startScript runs on the target's first console once the ISO is up. It lets
-// the laptop in over SSH, and ends at the installer's screen: nothing is
-// installed until someone confirms it there.
-func startScript(base netip.AddrPort, key string, arcus bool) string {
-	script := `#!/bin/bash
-cd /root || exit 1
-get() { curl -fsS --retry 10 --retry-all-errors --retry-delay 2 "$@"; }
-mkdir -p .ssh && chmod 700 .ssh && echo 'KEY' >.ssh/authorized_keys && systemctl start sshd &&
-	get -T /etc/ssh/ssh_host_ed25519_key.pub BASE/hostkey ||
-	echo "crashcart: this machine can't be reached over SSH"
-`
-	if arcus {
-		script += `for f in arcus-install arcus; do
-	get -o "$f" "BASE/$f" || {
-		echo "crashcart: can't download $f"
-		exit 1
-	}
-	chmod +x "$f"
-done
-`
-	}
-	script += `# The download of the root filesystem, which has been copied since.
-umount /run/archiso/httpspace 2>/dev/null
-`
-	if arcus {
-		script += `./arcus-install
-echo "To start the installer again: /root/arcus-install"
-`
-	}
-	return strings.NewReplacer("BASE", "http://"+base.String(), "KEY", key).Replace(script)
 }

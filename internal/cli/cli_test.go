@@ -334,6 +334,25 @@ func TestRecordings(t *testing.T) {
 	}
 }
 
+func TestPickSource(t *testing.T) {
+	dir := t.TempDir()
+	iso := filepath.Join(dir, "my.iso")
+	if err := os.WriteFile(iso, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for what, want := range map[string]string{
+		"arch": "", "memtest": "", "debian": "", iso: "", dir: "is not a file", dir + "/no.iso": "is not arch, memtest, debian or the path of an ISO",
+	} {
+		from, err := pickSource(what)
+		if (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", what, err)
+		}
+		if err == nil && (from.get == nil || len(from.tools) == 0) {
+			t.Errorf("%s: %+v", what, from)
+		}
+	}
+}
+
 // TestLogIn has nothing to log in to without a session.
 func TestLogIn(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())

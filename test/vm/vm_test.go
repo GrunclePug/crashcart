@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
 	"net/http"
 	"os"
@@ -721,15 +722,7 @@ func (m *machine) logIn(t *testing.T) {
 // is on the Arch ISO.
 func (m *machine) recorded(t *testing.T, target *machine, command string) {
 	t.Helper()
-	out := m.sh(t, "base64 -w 0 $(ls /home/tester/.local/state/crashcart/recordings/"+command+"-*.pcapng | tail -n 1)")
-	b, err := base64.StdEncoding.DecodeString(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	entries, err := ft.Recording(b)
-	if err != nil {
-		t.Error(err)
-	}
+	b, entries := m.recording(t, command)
 	asks, offers := 0, 0
 	var said []string
 	for _, e := range entries {
@@ -747,7 +740,144 @@ func (m *machine) recorded(t *testing.T, target *machine, command string) {
 		t.Errorf("%d DHCP requests and %d answers in it", asks, offers)
 	}
 	t.Logf("recorded %d bytes, %d entries, with these messages:\n%s", len(b), len(entries), strings.Join(said, "\n"))
-	target.sh(t, "base64 -d >/tmp/x.pcapng <<<"+out[:min(len(out), 80_000)/4*4]+"; tcpdump -n -r /tmp/x.pcapng 2>&1 | grep -q 'BOOTP/DHCP, Reply'")
+	target.sh(t, "base64 -d >/tmp/x.pcapng <<<"+base64.StdEncoding.EncodeToString(b[:min(len(b), 60_000)])+
+		"; tcpdump -n -r /tmp/x.pcapng 2>&1 | grep -q 'BOOTP/DHCP, Reply'")
+}
+
+// recording returns the command's newest one, which may still be growing.
+func (m *machine) recording(t *testing.T, command string) ([]byte, []ft.Recorded) {
+	t.Helper()
+	b, err := base64.StdEncoding.DecodeString(m.sh(t, "base64 -w 0 $(ls /home/tester/.local/state/crashcart/recordings/"+command+"-*.pcapng | tail -n 1)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := ft.Recording(b)
+	if err != nil {
+		t.Error(err)
+	}
+	return b, entries
+}
+
+// TestMemtest boots the memory test of a cached ISO with both kinds of
+// firmware, and without internet.
+func TestMemtest(t *testing.T) {
+	t.Parallel()
+	a, b := cable(t)
+	m := laptop(t, a, office, "")
+	iso := filepath.Base(arch(t).iso)
+	m.sh(t, `cd /home/tester/.cache; dir=crashcart/iso/`+strings.TrimSuffix(iso, ".iso")+`
+mkdir -p $dir; bsdtar -x -C $dir -f /mnt/iso/`+iso+` 'boot/memtest86+/memtest'; chown -R tester: crashcart`)
+	wan := m.iface(t, wanMAC)
+	m.monitor(t, "set_link wan off")
+	eventually(t, 30*time.Second, "the laptop is offline", func() error {
+		_, err := m.try(`[ "$(nmcli -g GENERAL.STATE device show ` + wan + `)" = "20 (unavailable)" ]`)
+		return err
+	})
+	before := m.state(t)
+	m.crash(t, "boot memtest --iface "+m.iface(t, portMAC))
+	m.shows(t, 2*time.Minute, "now gives out addresses")
+	for _, uefi := range []bool{false, true} {
+		options := firmware(t, uefi)
+		if !uefi {
+			options = append(options, "-vga", "std")
+		}
+		target := start(t, "target", append(append([]string{"-m", "512M"}, options...), b...)...)
+		eventually(t, 90*time.Second, "the memory test is on the screen", func() error {
+			if blue := target.blue(t); blue < 0.5 {
+				return fmt.Errorf("%.0f%% of it is blue", 100*blue)
+			}
+			return nil
+		})
+		target.screenshot(t, fmt.Sprintf("memtest-%v", uefi))
+		if !strings.Contains(m.screen(), "loading the memory test") {
+			t.Errorf("crashcart shows\n%s", m.screen())
+		}
+		target.stop()
+	}
+	t.Logf("boot:\n%s", m.screen())
+	m.keys("C-c")
+	m.shows(t, 15*time.Second, "exit status 0")
+	same(t, m, before)
+}
+
+// blue returns how much of the machine's screen has the memory test's colour.
+func (m *machine) blue(t *testing.T) float64 {
+	t.Helper()
+	file := filepath.Join(m.dir, "screen.png")
+	os.Remove(file)
+	m.monitor(t, "screendump "+file+" -f png")
+	f, err := os.Open(file)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	screen, err := png.Decode(f)
+	if err != nil {
+		return 0
+	}
+	blue, all := 0, 0
+	for y := screen.Bounds().Min.Y; y < screen.Bounds().Max.Y; y += 3 {
+		for x := screen.Bounds().Min.X; x < screen.Bounds().Max.X; x += 3 {
+			all++
+			if r, g, b, _ := screen.At(x, y).RGBA(); b > 0x8000 && r < 0x3000 && g < 0x3000 {
+				blue++
+			}
+		}
+	}
+	return float64(blue) / float64(all)
+}
+
+// TestDebian boots Debian's installer up to the point where it has a network,
+// which it asks for after three questions.
+func TestDebian(t *testing.T) {
+	t.Parallel()
+	a, b := cable(t)
+	packages := ""
+	if os.Getenv("LAPTOP") != "debian-13" {
+		packages = "debian-archive-keyring"
+	}
+	m := laptop(t, a, office, packages)
+	before := m.state(t)
+	m.crash(t, "boot debian --iface "+m.iface(t, portMAC))
+	m.shows(t, 3*time.Minute, "now gives out addresses")
+	target := start(t, "target", append(append([]string{"-m", "1G"}, firmware(t, true)...), b...)...)
+	m.shows(t, 2*time.Minute, "loading Debian's installer")
+	started, dropped, asked := time.Now(), false, false
+	eventually(t, 3*time.Minute, "the installer has an address", func() error {
+		_, entries := m.recording(t, "boot")
+		asked = false
+		for _, e := range entries {
+			f, _ := frame.Parse(e.Frame)
+			d, ok := frame.FrameDHCP(f)
+			asked = asked || ok && d.Class == "d-i"
+			if asked && ok && d.Type == frame.DHCPAck {
+				return nil
+			}
+		}
+		if !asked && time.Since(started) > 20*time.Second { // Enter would also end its wait for an answer
+			target.monitor(t, "sendkey ret")
+			if !dropped { // as a network card does when its driver starts, a few seconds before that
+				dropped = true
+				m.monitor(t, "set_link cable off")
+				time.Sleep(2 * time.Second)
+				m.monitor(t, "set_link cable on")
+			}
+		}
+		time.Sleep(2 * time.Second)
+		return errors.New("it hasn't")
+	})
+	eventually(t, 30*time.Second, "it asks the next question", func() error {
+		time.Sleep(2 * time.Second)
+		if target.blue(t) > 0.95 {
+			return errors.New("its screen is empty")
+		}
+		return nil
+	})
+	target.screenshot(t, "installer")
+	t.Logf("boot:\n%s", m.screen())
+	m.keys("C-c")
+	m.shows(t, 15*time.Second, "exit status 0")
+	same(t, m, before)
 }
 
 // TestOffline downloads what boot needs, over a connection that breaks, and
