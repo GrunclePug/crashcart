@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -153,8 +155,8 @@ func TestISOOffline(t *testing.T) {
 
 // TestDownload goes on after a connection that breaks or stalls.
 func TestDownload(t *testing.T) {
-	defer func(a, b time.Duration) { stallTime, retryTime = a, b }(stallTime, retryTime)
-	stallTime, retryTime = 200*time.Millisecond, time.Millisecond
+	defer func(a, b, c time.Duration) { stallTime, retryTime, patience = a, b, c }(stallTime, retryTime, patience)
+	stallTime, retryTime, patience = 200*time.Millisecond, time.Millisecond, 300*time.Millisecond
 	content := strings.Repeat("0123456789", 100_000)
 	half := len(content) / 2
 	for _, tt := range []struct {
@@ -187,7 +189,20 @@ func TestDownload(t *testing.T) {
 			}
 			io.WriteString(w, content) // a server that knows no ranges
 		}, 2, ""},
-		{"no answer", func(w http.ResponseWriter, r *http.Request, _ int) { <-r.Context().Done() }, maxTries, "no data for 200ms"},
+		{"no answer", func(w http.ResponseWriter, r *http.Request, _ int) { <-r.Context().Done() }, 3, "no data for 200ms"},
+		{"part of the rest", func(w http.ResponseWriter, r *http.Request, try int) {
+			if try == 1 {
+				w.Header().Set("Content-Length", fmt.Sprint(len(content)))
+				io.WriteString(w, content[:half])
+				return
+			}
+			from := 0
+			fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-", &from)
+			end := min(from+half/2, len(content))
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", from, end-1, len(content)))
+			w.WriteHeader(http.StatusPartialContent)
+			io.WriteString(w, content[from:end])
+		}, 3, ""},
 		{"overloaded", func(w http.ResponseWriter, r *http.Request, try int) {
 			if try < 3 {
 				http.Error(w, "busy", http.StatusServiceUnavailable)
@@ -198,13 +213,13 @@ func TestDownload(t *testing.T) {
 		{"not there", func(w http.ResponseWriter, r *http.Request, _ int) { http.NotFound(w, r) }, 1, "404"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			tries := 0
+			var tries atomic.Int32
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				tries++
-				tt.serve(w, r, tries)
+				tt.serve(w, r, int(tries.Add(1)))
 			}))
 			defer s.Close()
 			f, _ := fetcher(t, "")
+			f.Client = NewClient()
 			f.Progress = func(_ string, done, total int64) {
 				if total >= 0 && done > total {
 					t.Errorf("%d of %d", done, total)
@@ -212,8 +227,8 @@ func TestDownload(t *testing.T) {
 			}
 			file := filepath.Join(t.TempDir(), "x")
 			err := f.download(context.Background(), s.URL, file, "x")
-			if (err == nil) != (tt.err == "") || err != nil && !strings.Contains(err.Error(), tt.err) || tries != tt.tries {
-				t.Errorf("%d tries, %v", tries, err)
+			if (err == nil) != (tt.err == "") || err != nil && !strings.Contains(err.Error(), tt.err) || int(tries.Load()) != tt.tries {
+				t.Errorf("%d tries, %v", tries.Load(), err)
 			}
 			if b, _ := os.ReadFile(file); err == nil && string(b) != content {
 				t.Errorf("got %d bytes", len(b))
@@ -233,6 +248,59 @@ func TestDownload(t *testing.T) {
 		if err := f.download(context.Background(), s.URL, "/dev/full", ""); err == nil || !strings.Contains(err.Error(), "no space") {
 			t.Errorf("a full disk: %v", err)
 		}
+	}
+}
+
+// TestDeadConnection makes a new connection after one that went silent, also to
+// a server that would do several requests over one.
+func TestDeadConnection(t *testing.T) {
+	defer func(a, b time.Duration) { stallTime, retryTime = a, b }(stallTime, retryTime)
+	stallTime, retryTime = 500*time.Millisecond, time.Millisecond
+	content := strings.Repeat("0123456789", 400_000)
+	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "", time.Time{}, strings.NewReader(content))
+	}))
+	s.EnableHTTP2 = true
+	s.StartTLS()
+	defer s.Close()
+
+	// The way to it, on which the first connection dies after a megabyte.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for n := 1; ; n++ {
+			near, err := l.Accept()
+			if err != nil {
+				return
+			}
+			defer near.Close()
+			far, err := net.Dial("tcp", s.Listener.Addr().String())
+			if err != nil {
+				return
+			}
+			defer far.Close()
+			go io.Copy(far, near)
+			if n == 1 {
+				go io.CopyN(near, far, 1<<20)
+			} else {
+				go io.Copy(near, far)
+			}
+		}
+	}()
+	f, _ := fetcher(t, "")
+	old := http.DefaultTransport
+	defer func() { http.DefaultTransport = old }()
+	http.DefaultTransport = s.Client().Transport // which trusts the server
+	f.Client = NewClient()
+	file := filepath.Join(t.TempDir(), "x")
+	if err := f.download(t.Context(), "https://"+l.Addr().String()+"/", file, ""); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(file); string(b) != content {
+		t.Errorf("got %d bytes", len(b))
 	}
 }
 
@@ -329,6 +397,45 @@ func TestVerify(t *testing.T) {
 		t.Errorf("key revoked by its owner: %v", err)
 	}
 }
+
+// TestArcusRateLimited gets both files when GitHub's API refuses to answer.
+func TestArcusRateLimited(t *testing.T) {
+	const releases = "https://github.com/grunclepug/arcus/releases/"
+	f, _ := fetcher(t, "")
+	f.Release = ArcusRelease
+	f.Client = &http.Client{Transport: roundTrip(func(r *http.Request) *http.Response {
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Request: r}
+		body := ""
+		switch url, name := r.URL.String(), filepath.Base(r.URL.Path); {
+		case url == ArcusRelease.ReleaseURL:
+			resp.StatusCode = http.StatusTooManyRequests
+		case url == releases+"latest":
+			resp.StatusCode = http.StatusFound
+			resp.Header.Set("Location", releases+"tag/v0.9.0")
+		case url == releases+"download/v0.9.0/sha256sums.txt":
+			for _, name := range arcusFiles {
+				body += fmt.Sprintf("%x  %s\n", sha256.Sum256([]byte(name)), name)
+			}
+		case url == releases+"download/v0.9.0/"+name:
+			body = name
+		default:
+			resp.StatusCode = http.StatusNotFound
+		}
+		resp.Body = io.NopCloser(strings.NewReader(body))
+		return resp
+	})}
+	dir, err := f.LatestArcus(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "arcus")); string(b) != "arcus" {
+		t.Errorf("got %q", b)
+	}
+}
+
+type roundTrip func(*http.Request) *http.Response
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r), nil }
 
 func TestArcus(t *testing.T) {
 	assets := map[string]string{"arcus": "the manager", "arcus-install": "the installer"}

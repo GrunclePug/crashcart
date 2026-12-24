@@ -49,7 +49,7 @@ func (f *Fetcher) LatestArcus(ctx context.Context) (string, error) {
 }
 
 func (f *Fetcher) latestArcus(ctx context.Context, cfg selfupdate.Config, releases string) (string, error) {
-	cfg.AssetName = arcusFiles[0]
+	cfg.AssetName, cfg.HTTPClient = arcusFiles[0], f.Client
 	u, err := selfupdate.New(cfg)
 	if err != nil {
 		return "", err

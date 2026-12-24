@@ -19,7 +19,6 @@ const (
 	maxSize    = 16 << 20
 	maxFrames  = 15 << 20 // of that, so that how the session ended still fits
 	maxTraffic = 1000     // frames that are only the traffic of the machines
-	headers    = 42       // how much of those is kept: Ethernet, IPv4 and ports
 	snapLen    = 1 << 16
 )
 
@@ -85,7 +84,7 @@ func (r *Recorder) Frame(b []byte, sent bool) {
 		return
 	}
 	kept := b[:min(len(b), snapLen)]
-	if !telling(b) {
+	if n := headers(b); n < len(b) {
 		r.mu.Lock()
 		r.traffic++
 		enough := r.traffic > maxTraffic
@@ -93,7 +92,7 @@ func (r *Recorder) Frame(b []byte, sent bool) {
 		if enough {
 			return
 		}
-		kept = b[:min(len(b), headers)]
+		kept = b[:n]
 	}
 	now := uint64(time.Now().UnixMicro())
 	out := binary.LittleEndian.AppendUint32(nil, 0) // the only port
@@ -109,16 +108,35 @@ func (r *Recorder) Frame(b []byte, sent bool) {
 	r.write(blockPacket, options(out, option{2, binary.LittleEndian.AppendUint32(nil, direction)}), maxFrames)
 }
 
-// telling reports whether a frame is of the kind crashcart learns from: one to
-// more than one machine, one that isn't IP, ICMPv6, DHCP or TFTP.
-func telling(b []byte) bool {
+// headers returns the length of a frame's headers, or all of it if crashcart
+// learns from the contents: ARP, an announcement, ICMPv6, DHCP or TFTP.
+func headers(b []byte) int {
 	f, ok := frame.Parse(b)
-	if !ok || f.Dst[0]&1 != 0 || f.Type != frame.TypeIPv4 && f.Type != frame.TypeIPv6 {
-		return true
+	if !ok {
+		return len(b)
 	}
-	ip, _ := frame.ParseIP(f)
+	start := len(b) - len(f.Payload)
+	switch f.Type {
+	case 0, frame.TypeARP, frame.TypeLLDP, frame.TypeEAP:
+		return len(b)
+	case frame.TypeIPv4, frame.TypeIPv6:
+	default:
+		return start
+	}
+	ip, ok := frame.ParseIP(f)
+	if !ok {
+		return start
+	}
 	udp, _ := frame.ParseUDP(ip)
-	return ip.Protocol == frame.ProtoICMPv6 || isBoot(udp.SrcPort) || isBoot(udp.DstPort)
+	if ip.Protocol == frame.ProtoICMPv6 || isBoot(udp.SrcPort) || isBoot(udp.DstPort) {
+		return len(b)
+	}
+	if f.Type == frame.TypeIPv6 {
+		start += 40
+	} else {
+		start += int(f.Payload[0]&0x0f) * 4
+	}
+	return min(len(b), start+8) // with the ports
 }
 
 func isBoot(port uint16) bool { return port >= 67 && port <= 69 }

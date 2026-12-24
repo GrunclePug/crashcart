@@ -2,8 +2,8 @@
 // to them. The root side opens a raw socket on a wired port and hands it back,
 // writes and removes one fixed file that makes NetworkManager's DHCP server
 // answer network boot requests, and turns IP forwarding off again if it was off
-// before, which it remembers in another fixed file. It never reads a frame from the cable, and takes no path from the
-// user.
+// before, which it remembers in another fixed file. It never reads a frame from
+// the cable, and takes no path from the user.
 package rootside
 
 import (

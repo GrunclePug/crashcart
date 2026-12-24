@@ -66,7 +66,7 @@ func recording(t *testing.T) []byte {
 	}
 	want := []ft.Recorded{
 		{Message: "before"}, {Frame: discover}, {Message: "two"}, {Message: "lines 7"},
-		{Frame: ft.EAP(1), Sent: true}, {Frame: chat(700)[:headers]},
+		{Frame: ft.EAP(1), Sent: true}, {Frame: chat(700)[:42]},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d entries", len(got))
@@ -79,21 +79,26 @@ func recording(t *testing.T) []byte {
 	return file.Bytes()
 }
 
-func TestTelling(t *testing.T) {
+func TestHeaders(t *testing.T) {
 	offer := ft.Offer(7, ft.Machine)
 	copy(offer, ft.Machine[:]) // to one machine
-	icmp := ft.RouterAdvert()
-	copy(icmp, ft.Machine[:])
+	everyone := chat(700)
+	copy(everyone, frame.Broadcast[:])
+	ping := ft.RouterAdvert()
+	talk := bytes.Clone(ping)
+	talk[20] = frame.ProtoUDP
+	const all = -1
 	for name, tt := range map[string]struct {
 		frame []byte
-		want  bool
+		want  int
 	}{
-		"DHCP to everyone": {ft.Asks(), true}, "DHCP to one": {offer, true}, "ARP": {ft.ARP(true, ft.Machine, ft.Server, "192.0.2.1", "192.0.2.5"), true},
-		"spanning tree": {ft.BPDU(), true}, "ICMPv6": {icmp, true}, "traffic": {chat(70), false}, "cut off": {[]byte{1, 2}, true},
-		"tagged traffic": {ft.Tagged(7, chat(70)), false},
+		"DHCP to everyone": {ft.Asks(), all}, "DHCP to one": {offer, all}, "ARP": {ft.ARP(true, ft.Machine, ft.Server, "192.0.2.1", "192.0.2.5"), all},
+		"spanning tree": {ft.BPDU(), all}, "ICMPv6": {ping, all}, "cut off": {[]byte{1, 2}, all},
+		"traffic": {chat(70), 42}, "traffic to everyone": {everyone, 42}, "tagged traffic": {ft.Tagged(7, chat(70)), 46}, "IPv6 traffic": {talk, 62},
+		"PPPoE": {ft.Ethernet(ft.Machine, ft.Server, 0x8864, chat(70)), 14}, "not really IP": {ft.Ethernet(ft.Machine, ft.Server, frame.TypeIPv4, chat(70)), 14},
 	} {
-		if got := telling(tt.frame); got != tt.want {
-			t.Errorf("%s: %v", name, got)
+		if got := headers(tt.frame); got != tt.want && (tt.want != all || got != len(tt.frame)) {
+			t.Errorf("%s: %d of %d", name, got, len(tt.frame))
 		}
 	}
 }
@@ -110,8 +115,7 @@ func TestLimits(t *testing.T) {
 	if err != nil || len(got) != maxTraffic {
 		t.Errorf("%d frames of traffic, %v", len(got), err)
 	}
-	big := make([]byte, 9000)
-	copy(big, frame.Broadcast[:])
+	big := ft.Ethernet(frame.Broadcast, ft.Machine, frame.TypeLLDP, make([]byte, 9000))
 	for range 3000 {
 		r.Frame(big, false)
 	}

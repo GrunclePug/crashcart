@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -255,10 +256,11 @@ func (f *Fetcher) get(ctx context.Context, url string, from int64) (*http.Respon
 	default:
 		resp.Body.Close()
 		err := fmt.Errorf("%s: %s", url, resp.Status)
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-			return nil, finalError{err}
+		switch code := resp.StatusCode; {
+		case code >= 500, code == http.StatusRequestTimeout, code == http.StatusTooManyRequests:
+			return nil, err
 		}
-		return nil, err
+		return nil, finalError{err}
 	}
 	return resp, nil
 }
@@ -270,11 +272,9 @@ func (e finalError) Unwrap() error { return e.error }
 
 // Tests shorten these.
 var (
-	stallTime = 30 * time.Second // without data, a connection is given up
-	retryTime = 2 * time.Second
+	retryTime = 2 * time.Second // the pause before another try
+	patience  = 2 * time.Minute // with tries that bring nothing: Wi-Fi may take a while to come back
 )
-
-const maxTries = 5 // in a row that bring nothing
 
 // download saves url as path, showing progress as what unless that is empty. A
 // connection that breaks or stalls is made again, for the rest of the file.
@@ -284,7 +284,8 @@ func (f *Fetcher) download(ctx context.Context, url, path, what string) error {
 		return err
 	}
 	defer out.Close()
-	for tries := 0; ; {
+	var failing time.Time // since when
+	for {
 		before, err := out.Seek(0, io.SeekEnd)
 		if err != nil {
 			return err
@@ -296,12 +297,15 @@ func (f *Fetcher) download(ctx context.Context, url, path, what string) error {
 			return ctx.Err()
 		}
 		if after, _ := out.Seek(0, io.SeekEnd); after > before {
-			tries = 0
+			failing = time.Time{}
 		}
-		tries++
 		var final finalError
-		if errors.As(err, &final) || tries == maxTries {
+		if errors.As(err, &final) || !failing.IsZero() && time.Since(failing) > patience {
 			return fmt.Errorf("download: %w", err)
+		}
+		if failing.IsZero() {
+			failing = time.Now()
+			f.Say("Trying again: %v", err)
 		}
 		select {
 		case <-ctx.Done():
@@ -313,15 +317,8 @@ func (f *Fetcher) download(ctx context.Context, url, path, what string) error {
 
 // part downloads what is missing of url, from an offset on.
 func (f *Fetcher) part(ctx context.Context, url string, out *os.File, from int64, what string) error {
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	stalled := time.AfterFunc(stallTime, func() { cancel(fmt.Errorf("%s: no data for %v", url, stallTime)) })
-	defer stalled.Stop()
 	resp, err := f.get(ctx, url, from)
 	if err != nil {
-		if cause := context.Cause(ctx); cause != nil {
-			return cause
-		}
 		return err
 	}
 	defer resp.Body.Close()
@@ -334,22 +331,25 @@ func (f *Fetcher) part(ctx context.Context, url string, out *os.File, from int64
 		return finalError{err}
 	}
 	size := resp.ContentLength
-	if size >= 0 {
-		size += from
+	if resp.StatusCode == http.StatusPartialContent { // maybe not up to the end
+		_, all, _ := strings.Cut(resp.Header.Get("Content-Range"), "/")
+		if size, err = strconv.ParseInt(all, 10, 64); err != nil {
+			size = -1
+		}
 	}
 	w := &counter{w: out, n: from, report: func(n int64) {
 		if what != "" {
 			f.Progress("downloading "+what, n, size)
 		}
-	}, wrote: func() { stalled.Reset(stallTime) }}
+	}}
 	if _, err = io.Copy(w, resp.Body); err == nil {
+		if w.n < size {
+			return fmt.Errorf("%s: only %d of %d bytes came", url, w.n, size)
+		}
 		return nil
 	}
 	if w.err != nil {
 		return finalError{w.err}
-	}
-	if cause := context.Cause(ctx); cause != nil {
-		return cause
 	}
 	return fmt.Errorf("%s: %w", url, err)
 }
@@ -361,14 +361,12 @@ type counter struct {
 	err    error // the writer's
 	last   time.Time
 	report func(int64)
-	wrote  func()
 }
 
 func (c *counter) Write(b []byte) (int, error) {
 	n, err := c.w.Write(b)
 	c.n += int64(n)
 	c.err = err
-	c.wrote()
 	if time.Since(c.last) > 250*time.Millisecond {
 		c.last = time.Now()
 		c.report(c.n)

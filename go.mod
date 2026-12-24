@@ -2,7 +2,7 @@ module github.com/grunclepug/crashcart
 
 go 1.27.5
 
-require github.com/grunclepug/rig v0.1.1
+require github.com/grunclepug/rig v0.1.2
 
 require (
 	github.com/BurntSushi/toml v1.4.1-0.20240526193622-a339e1f7089c // indirect

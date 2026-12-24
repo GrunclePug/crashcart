@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/grunclepug/rig/atomicfile"
 )
@@ -31,10 +32,18 @@ const Host = "target"
 type Shell struct {
 	Key string // the public key that gets in, one line
 	dir string
+
+	mu     sync.Mutex
+	closed bool
 }
 
 // New makes a key in dir, which it creates.
-func New(ctx context.Context, dir string) (*Shell, error) {
+func New(ctx context.Context, dir string) (s *Shell, err error) {
+	defer func() {
+		if err != nil {
+			os.RemoveAll(dir)
+		}
+	}()
 	if err := os.RemoveAll(dir); err != nil {
 		return nil, err
 	}
@@ -69,6 +78,11 @@ func (s *Shell) Open(address netip.Addr, hostKey string) error {
 	hostKey = strings.TrimSpace(hostKey)
 	if !publicKey.MatchString(hostKey) {
 		return errors.New("that is not an Ed25519 key")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("the session has ended")
 	}
 	fields := strings.Fields(hostKey)
 	if err := atomicfile.Write(s.path(hostsFile), []byte(Host+" "+fields[0]+" "+fields[1]+"\n"), 0o600); err != nil {
@@ -105,6 +119,9 @@ Host ` + Host + `
 // Command returns the ssh command that runs a command on the machine, or opens
 // a shell there without one.
 func Command(dir string, terminal bool, command []string) ([]string, error) {
+	if len(command) > 0 && command[0] == "--" { // as other programs want it before a command
+		command = command[1:]
+	}
 	config := filepath.Join(dir, configFile)
 	if _, err := os.Stat(config); errors.Is(err, os.ErrNotExist) {
 		return nil, errors.New("there is no machine to log in to: 'crashcart boot' says when there is")
@@ -118,7 +135,16 @@ func Command(dir string, terminal bool, command []string) ([]string, error) {
 	return append(append(args, "--", Host), command...), nil
 }
 
-// Remove deletes the key and all that goes with it, and reports whether there
+// Close deletes the key and all that goes with it.
+func (s *Shell) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	_, err := Remove(s.dir)
+	return err
+}
+
+// Remove deletes what a killed session left in dir, and reports whether there
 // was anything.
 func Remove(dir string) (bool, error) {
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {

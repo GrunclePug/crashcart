@@ -98,7 +98,13 @@ func (s *session) end(ctx context.Context) error {
 	if err := restore(ctx, s.was); err != nil {
 		return err
 	}
-	return os.Remove(s.file)
+	if err := os.Remove(s.file); err != nil {
+		return err
+	}
+	if rootside.Leftover() {
+		return errors.New("the part that ran as root ended early: run 'crashcart stop' to put back the network settings it changed")
+	}
+	return nil
 }
 
 // restore activates what was on the port before, unless its cable is out:
@@ -146,13 +152,6 @@ func cleanUp(ctx context.Context, u *ui, file string) (bool, error) {
 			return found, err
 		}
 	}
-	if rootside.Leftover() {
-		found = true
-		u.say("Root is needed to put back the network settings a killed session changed.")
-		if err := rootside.Clean(ctx); err != nil {
-			return found, err
-		}
-	}
 	if dir, err := shellDir(); err == nil {
 		old, err := shell.Remove(dir)
 		if err != nil {
@@ -166,6 +165,13 @@ func cleanUp(ctx context.Context, u *ui, file string) (bool, error) {
 			u.say("%v", err) // only disk space
 		}
 		found = found || files
+	}
+	if rootside.Leftover() { // last, as the user may not want to type a password
+		found = true
+		u.say("Root is needed to put back the network settings a killed session changed.")
+		if err := rootside.Clean(ctx); err != nil {
+			return found, err
+		}
 	}
 	return found, nil
 }

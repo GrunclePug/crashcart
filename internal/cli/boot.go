@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -79,10 +78,13 @@ func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	defer shell.Remove(dir)
+	defer func() { err = errors.Join(err, way.Close()) }()
 	stages := &stages{u: u, seen: map[string]bool{}}
 	files := netboot.Boot{ISO: iso, Arcus: arcus, Key: way.Key, Report: stages.report,
 		HostKey: func(machine netip.Addr, key string) error {
+			if !address.Contains(machine) {
+				return fmt.Errorf("%s isn't on the cable", machine)
+			}
 			if err := way.Open(machine, key); err != nil {
 				return err
 			}
@@ -164,7 +166,7 @@ func fetcher(u *ui) (*netboot.Fetcher, error) {
 		return nil, err
 	}
 	return &netboot.Fetcher{
-		Dir: cache, Mirror: netboot.Mirror, Release: netboot.ArcusRelease, Client: &http.Client{}, Say: u.say,
+		Dir: cache, Mirror: netboot.Mirror, Release: netboot.ArcusRelease, Client: netboot.NewClient(), Say: u.say,
 		Progress: func(what string, done, total int64) {
 			switch {
 			case total > 0:

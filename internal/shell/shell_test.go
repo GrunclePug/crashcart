@@ -47,6 +47,9 @@ func TestShell(t *testing.T) {
 	if command, _ = Command(dir, true, []string{"-x", "a b"}); !slices.Equal(command, []string{"ssh", "-F", dir + "/ssh_config", "-t", "--", Host, "-x", "a b"}) {
 		t.Errorf("%q", command)
 	}
+	if command, _ = Command(dir, false, []string{"--", "true"}); !slices.Equal(command[3:], []string{"--", Host, "true"}) {
+		t.Errorf("%q", command)
+	}
 	if command, _ = Command(dir, false, []string{"true"}); slices.Contains(command, "-t") {
 		t.Errorf("%q", command)
 	}
@@ -66,10 +69,13 @@ func TestShell(t *testing.T) {
 		t.Errorf("%v: %s", err, out)
 	}
 
-	if found, err := Remove(dir); !found || err != nil {
-		t.Errorf("%v, %v", found, err)
+	if err := s.Close(); err != nil {
+		t.Error(err)
+	}
+	if err := s.Open(netip.MustParseAddr("192.0.2.5"), hostKey); err == nil {
+		t.Error("a machine that comes too late opened it again")
 	}
 	if found, err := Remove(dir); found || err != nil {
-		t.Errorf("again: %v, %v", found, err)
+		t.Errorf("still there: %v, %v", found, err)
 	}
 }
