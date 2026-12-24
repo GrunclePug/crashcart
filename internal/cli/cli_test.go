@@ -156,6 +156,7 @@ func TestNewLink(t *testing.T) {
 	ack = bytes.Replace(ack, []byte{53, 1, frame.DHCPOffer}, []byte{53, 1, frame.DHCPAck}, 1)
 	ack = bytes.Replace(ack, []byte{192, 0, 2, 77}, []byte{10, 42, 0, 77}, 1)
 	for range 2 {
+		s.State(serve.Starting)
 		s.State(serve.Serving)
 		if u.status == "" {
 			t.Error("no status while waiting")
@@ -166,7 +167,13 @@ func TestNewLink(t *testing.T) {
 		}
 		s.State(serve.Lost)
 	}
-	if n := strings.Count(b.String(), "10.42.0.77 "); n != 2 {
+	s.State(serve.Starting)
+	s.Packet(receive(t, true, ack)) // before serving was reported
+	s.State(serve.Serving)
+	if u.status != "" {
+		t.Errorf("status %q after a quick machine", u.status)
+	}
+	if n := strings.Count(b.String(), "10.42.0.77 "); n != 3 {
 		t.Errorf("%d reports in %q", n, b.String())
 	}
 }

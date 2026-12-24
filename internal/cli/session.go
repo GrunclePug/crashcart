@@ -144,19 +144,19 @@ func cleanUp(ctx context.Context, u *ui, file string) (bool, error) {
 			return found, err
 		}
 	}
-	if dir, err := xdg.CacheDir("crashcart"); err != nil {
-		return found, err
-	} else if n, err := netboot.Clean(dir); err != nil {
-		return found, err
-	} else if n {
-		found = true
-	}
 	if rootside.Leftover() {
 		found = true
 		u.say("Root is needed to remove %s, which a killed session left behind.", rootside.DropIn)
 		if err := rootside.Clean(ctx); err != nil {
 			return found, err
 		}
+	}
+	if dir, err := xdg.CacheDir("crashcart"); err == nil {
+		files, err := netboot.Clean(dir)
+		if err != nil {
+			u.say("%v", err) // only disk space
+		}
+		found = found || files
 	}
 	return found, nil
 }

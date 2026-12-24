@@ -110,11 +110,13 @@ func serving(u *ui, p port.Port, conn *packet.Conn, address netip.Prefix, seen *
 				u.say("%s", linkName(p))
 				u.doing("Checking for %v that this isn't a real network.", serve.Window)
 			case serve.Starting:
+				clear(seen.known) // report the machine again, maybe it is another one
 				u.doing("Setting up %s.", p.Name)
 			case serve.Serving:
 				u.say("Nothing else is on this cable, so %s now gives out addresses in %s. Ctrl-C ends that.", p.Name, address.Masked())
-				clear(seen.known) // report the machine again, maybe it is another one
-				u.doing("Waiting for the machine to ask for an address.")
+				if len(seen.known) == 0 { // or it was quicker than this
+					u.doing("Waiting for the machine to ask for an address.")
+				}
 			case serve.Lost:
 				u.say("The link was lost, so %s stopped giving out addresses. The next link is checked again.", p.Name)
 			}
