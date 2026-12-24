@@ -129,7 +129,7 @@ func headers(b []byte) (n int, whole bool) {
 		return n, false
 	}
 	udp, _ := frame.ParseUDP(ip)
-	if isDiscovery(ip) || isBoot(udp.SrcPort) || isBoot(udp.DstPort) {
+	if f.Type == frame.TypeIPv6 && isDiscovery(ip) || isBoot(udp.SrcPort) || isBoot(udp.DstPort) {
 		return len(b), true
 	}
 	if f.Type == frame.TypeIPv6 {
