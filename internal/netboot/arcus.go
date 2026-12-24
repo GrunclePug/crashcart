@@ -13,32 +13,39 @@ import (
 // The programs the target downloads from its startup script.
 var arcusFiles = []string{"arcus-install", "arcus"}
 
-// Arcus returns a directory with the latest release's installer and manager,
-// checked against the release's checksums. If that fails, the newest cached
-// release is used.
-func (f *Fetcher) Arcus(ctx context.Context) (string, error) {
-	return f.arcus(ctx, selfupdate.Config{
-		ReleaseURL:    selfupdate.GitHubLatestURL("grunclepug", "arcus"),
-		ChecksumsName: "sha256sums.txt",
-		UserAgent:     "crashcart",
-	})
+// ArcusRelease is where arcus comes from.
+var ArcusRelease = selfupdate.Config{
+	ReleaseURL:    selfupdate.GitHubLatestURL("grunclepug", "arcus"),
+	ChecksumsName: "sha256sums.txt",
+	UserAgent:     "crashcart",
 }
 
-func (f *Fetcher) arcus(ctx context.Context, cfg selfupdate.Config) (string, error) {
-	releases := filepath.Join(f.Dir, "arcus")
-	dir, err := f.latestArcus(ctx, cfg, releases)
+// Arcus is LatestArcus, but if that fails the newest cached release will do.
+func (f *Fetcher) Arcus(ctx context.Context) (string, error) {
+	dir, err := f.LatestArcus(ctx)
 	if err == nil {
 		return dir, nil
 	}
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	cached := newestRelease(releases)
+	cached := newestRelease(filepath.Join(f.Dir, "arcus"))
 	if cached == "" {
+		return "", err
+	}
+	f.Say("Can't %v. Using the cached %s instead.", err, filepath.Base(cached))
+	return cached, nil
+}
+
+// LatestArcus returns a directory with the latest release's installer and
+// manager, checked against the release's checksums. It downloads them if the
+// cache doesn't have them.
+func (f *Fetcher) LatestArcus(ctx context.Context) (string, error) {
+	dir, err := f.latestArcus(ctx, f.Release, filepath.Join(f.Dir, "arcus"))
+	if err != nil {
 		return "", fmt.Errorf("get the latest arcus release: %w", err)
 	}
-	f.Say("Can't get the latest arcus release (%v), so using the cached %s.", err, filepath.Base(cached))
-	return cached, nil
+	return dir, nil
 }
 
 func (f *Fetcher) latestArcus(ctx context.Context, cfg selfupdate.Config, releases string) (string, error) {

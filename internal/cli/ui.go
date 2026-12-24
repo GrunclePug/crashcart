@@ -7,6 +7,8 @@ import (
 	"sync"
 
 	"github.com/grunclepug/rig/tty"
+
+	"github.com/grunclepug/crashcart/internal/record"
 )
 
 // ui prints lines, and on a terminal also a status line below them that keeps
@@ -16,6 +18,10 @@ type ui struct {
 	out    io.Writer
 	live   bool // out is a terminal
 	status string
+
+	rec     *record.Recorder // nil if this command isn't recorded
+	recFile *os.File         // nil until there is something in it
+	recLast string           // the last format of a status line
 }
 
 func newUI() *ui {
@@ -28,6 +34,7 @@ func (u *ui) say(format string, args ...any) {
 	defer u.mu.Unlock()
 	u.erase()
 	fmt.Fprintf(u.out, format+"\n", args...)
+	u.rec.Say(format, args...)
 	u.draw()
 }
 
@@ -39,6 +46,10 @@ func (u *ui) doing(format string, args ...any) {
 	u.status = ""
 	if u.live && format != "" {
 		u.status = fmt.Sprintf(format, args...)
+	}
+	if format != "" && format != u.recLast { // not every percent of a download
+		u.rec.Say(format, args...)
+		u.recLast = format
 	}
 	u.draw()
 }

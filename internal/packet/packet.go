@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"slices"
 	"syscall"
 	"time"
 
 	"github.com/grunclepug/crashcart/internal/frame"
+	"github.com/grunclepug/crashcart/internal/record"
 )
 
 // Not in the syscall package.
@@ -78,6 +80,9 @@ type Packet struct {
 
 // Conn is a raw socket from Open.
 type Conn struct {
+	// Recorder records every frame, if set.
+	Recorder *record.Recorder
+
 	f   *os.File
 	raw syscall.RawConn
 	buf []byte
@@ -117,15 +122,19 @@ func (c *Conn) Read() (Packet, error) {
 		default:
 			return Packet{}, fmt.Errorf("read from the port: %w", err)
 		}
-		f, ok := frame.Parse(append([]byte(nil), c.buf[:n]...))
+		b := append([]byte(nil), c.buf[:n]...)
+		f, ok := frame.Parse(b)
 		if !ok {
 			continue
 		}
 		if tag := vlanTag(c.oob[:oobn]); tag != 0 {
 			f.VLAN = tag // the kernel or the network card took it out of the frame
+			b = slices.Concat(b[:12], []byte{0x81, 0x00, byte(tag >> 8), byte(tag)}, b[12:])
 		}
 		ll, _ := from.(*syscall.SockaddrLinklayer)
-		return Packet{Frame: f, Sent: ll != nil && ll.Pkttype == syscall.PACKET_OUTGOING}, nil
+		sent := ll != nil && ll.Pkttype == syscall.PACKET_OUTGOING
+		c.Recorder.Frame(b, sent)
+		return Packet{Frame: f, Sent: sent}, nil
 	}
 }
 
@@ -169,6 +178,7 @@ func (c *Conn) Write(b []byte) error {
 	if err != nil {
 		return fmt.Errorf("send on the port: %w", err)
 	}
+	c.Recorder.Frame(b, true) // the socket doesn't see what it sends itself
 	return nil
 }
 

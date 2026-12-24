@@ -3,7 +3,9 @@ package frametest
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net/netip"
+	"strings"
 
 	"github.com/grunclepug/crashcart/internal/frame"
 )
@@ -190,4 +192,50 @@ func Offer(xid uint32, client frame.MAC) []byte {
 func Asks(options ...Option) []byte {
 	m := dhcp(1, 7, Machine, netip.IPv4Unspecified(), append([]Option{{53, []byte{frame.DHCPDiscover}}}, options...))
 	return UDP(frame.Broadcast, Machine, netip.MustParseAddrPort("0.0.0.0:68"), netip.MustParseAddrPort("255.255.255.255:67"), m)
+}
+
+// Recorded is an entry of a recording: a frame, or a message.
+type Recorded struct {
+	Frame   []byte
+	Sent    bool
+	Message string
+}
+
+// Recording reads what crashcart recorded on a port, so that a test can play
+// it back. It knows only the blocks crashcart writes.
+func Recording(b []byte) ([]Recorded, error) {
+	var out []Recorded
+	for n := 0; len(b) > 0; n++ {
+		if len(b) < 12 {
+			return out, fmt.Errorf("block %d is cut off", n)
+		}
+		kind, size := binary.LittleEndian.Uint32(b), int(binary.LittleEndian.Uint32(b[4:]))
+		if size < 12 || size%4 != 0 || size > len(b) || int(binary.LittleEndian.Uint32(b[size-4:])) != size {
+			return out, fmt.Errorf("block %d has a wrong length", n)
+		}
+		body := b[8 : size-4]
+		b = b[size:]
+		switch kind {
+		case 0x0a0d0d0a:
+			if len(body) < 4 || binary.LittleEndian.Uint32(body) != 0x1a2b3c4d {
+				return out, fmt.Errorf("block %d isn't in crashcart's byte order", n)
+			}
+		case 6:
+			if len(body) < 20 {
+				return out, fmt.Errorf("frame %d is cut off", n)
+			}
+			kept := int(binary.LittleEndian.Uint32(body[12:]))
+			options := 20 + (kept+3)/4*4
+			if options+8 > len(body) {
+				return out, fmt.Errorf("frame %d is cut off", n)
+			}
+			direction := binary.LittleEndian.Uint32(body[options+4:])
+			out = append(out, Recorded{Frame: body[20 : 20+kept], Sent: direction == 2})
+		case 9:
+			_, message, _ := strings.Cut(string(body), "\nMESSAGE=")
+			message, _, _ = strings.Cut(message, "\n")
+			out = append(out, Recorded{Message: message})
+		}
+	}
+	return out, nil
 }

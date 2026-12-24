@@ -7,8 +7,8 @@ package vm
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +21,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/grunclepug/crashcart/internal/frame"
+	ft "github.com/grunclepug/crashcart/internal/frametest"
 )
 
 const mirror = "https://geo.mirror.pkgbuild.com/iso/latest/"
@@ -128,51 +131,6 @@ func download(t *testing.T, url, file string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// arcus returns the version of the arcus release to put into the laptop's cache
-// up front, next to the ISO, or "" if crashcart can download it. It can't after
-// 60 requests to GitHub in an hour, and then uses what is cached.
-func arcus(t *testing.T) string {
-	t.Helper()
-	var limit struct {
-		Resources struct {
-			Core struct{ Remaining int }
-		}
-	}
-	if err := json.Unmarshal([]byte(download(t, "https://api.github.com/rate_limit", "")), &limit); err != nil {
-		t.Fatal(err)
-	}
-	if limit.Resources.Core.Remaining > 10 {
-		return ""
-	}
-	const releases = "https://github.com/grunclepug/arcus/releases/"
-	resp, err := http.Head(releases + "latest") // leads to the newest one
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	version := strings.TrimPrefix(filepath.Base(resp.Request.URL.Path), "v")
-	onceArcus.Do(func() {
-		dir := filepath.Join(filepath.Dir(arch(t).iso), "arcus", version)
-		if _, err := os.Stat(dir); err == nil {
-			return
-		}
-		work, err := os.MkdirTemp(filepath.Dir(arch(t).iso), "x-")
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, name := range []string{"arcus", "arcus-install"} {
-			download(t, releases+"download/v"+version+"/"+name, filepath.Join(work, name))
-		}
-		os.MkdirAll(filepath.Dir(dir), 0o755)
-		os.Chmod(work, 0o755)
-		os.Rename(work, dir) // another run may have been faster
-	})
-	t.Logf("GitHub's request limit is used up, so arcus %s comes from the cache", version)
-	return version
-}
-
-var onceArcus sync.Once
-
 // live returns the options that boot the ISO from a disk.
 func live(t *testing.T, memory string) []string {
 	i := arch(t)
@@ -192,9 +150,11 @@ func cable(t *testing.T) (laptop, target []string) {
 
 const password = "crashcart"
 
+const officeUUID = "11111111-2222-4333-8444-555555555555"
+
 // office saves a profile for the wired port, which crashcart has to bring back.
 // Ubuntu keeps it in netplan's files.
-const office = "nmcli connection add type ethernet con-name office connection.uuid 11111111-2222-4333-8444-555555555555 " +
+const office = "nmcli connection add type ethernet con-name office connection.uuid " + officeUUID + " " +
 	"ifname '*' ethernet.mac-address " + portMAC + " ipv4.method manual ipv4.addresses 192.0.2.10/24 ipv4.never-default yes ipv6.method disabled >/dev/null"
 
 // laptop boots the machine crashcart runs on: the Arch ISO, or what LAPTOP says.
@@ -259,7 +219,6 @@ useradd -m tester; echo tester:` + password + ` | chpasswd
 echo 'tester ALL=(ALL) ALL' > /etc/sudoers.d/tester
 `
 	}
-	seed := arcus(t)
 	m.sh(t, setup+`cat > /etc/polkit-1/rules.d/50-tester.rules <<'END'
 polkit.addRule(function(action, subject) {
 	if (subject.user == "tester" && action.id.indexOf("org.freedesktop.NetworkManager.") == 0) return "yes";
@@ -267,12 +226,11 @@ polkit.addRule(function(action, subject) {
 END
 mkfs.ext4 -q /dev/vdb
 mkdir /home/tester/.cache; mount /dev/vdb /home/tester/.cache
-if [ -n "`+seed+`" ]; then mkdir -p /home/tester/.cache/crashcart/arcus; cp -r "/mnt/iso/arcus/`+seed+`" /home/tester/.cache/crashcart/arcus/; fi
 chown -R tester: /home/tester/.cache
 systemctl start NetworkManager
 if [ -n "`+profile+`" ]; then
 	`+profile+`
-	nmcli connection up office >/dev/null
+	nmcli connection up `+officeUUID+` >/dev/null
 fi
 until curl -sf -o /dev/null https://archlinux.org; do sleep 0.5; done
 until [ "$(nmcli -t -f DEVICE,STATE device | grep -c '^[^l].*:connected$')" -ge `+settled+` ]; do sleep 0.5; done`)
@@ -295,12 +253,11 @@ func (m *machine) iface(t *testing.T, mac string) string {
 	return strings.TrimSpace(m.sh(t, `basename "$(dirname "$(grep -l `+mac+` /sys/class/net/*/address)")"`))
 }
 
-// crash runs crashcart as the user, in a terminal, and types the password if
+// crash runs crashcart as the user, in a terminal, and types the password when
 // asked. The terminal's text is what screen returns.
 func (m *machine) crash(t *testing.T, args string) {
 	t.Helper()
-	m.sh(t, `runuser -u tester -- tmux kill-server 2>/dev/null; cd /home/tester
-runuser -u tester -- env PATH=/usr/local/bin:/usr/bin:/bin XDG_CACHE_HOME=/home/tester/.cache tmux new-session -d -x 150 -y 50 'crashcart `+args+`; echo "exit status $?"; sleep 10000'`)
+	m.launch(t, args)
 	eventually(t, 10*time.Second, "crashcart "+args+" starts", func() error {
 		s := m.screen()
 		if strings.Contains(s, "password for tester") || strings.Contains(s, "] Password:") { // sudo, sudo-rs
@@ -312,6 +269,13 @@ runuser -u tester -- env PATH=/usr/local/bin:/usr/bin:/bin XDG_CACHE_HOME=/home/
 		}
 		return fmt.Errorf("no password prompt:\n%s", s)
 	})
+}
+
+// launch is crash for a command that needs no password.
+func (m *machine) launch(t *testing.T, args string) {
+	t.Helper()
+	m.sh(t, `runuser -u tester -- tmux kill-server 2>/dev/null; cd /home/tester
+runuser -u tester -- env PATH=/usr/local/bin:/usr/bin:/bin XDG_CACHE_HOME=/home/tester/.cache tmux new-session -d -x 150 -y 50 'crashcart `+args+`; echo "exit status $?"; sleep 10000'`)
 }
 
 func (m *machine) screen() string {
@@ -340,11 +304,12 @@ func (m *machine) shows(t *testing.T, limit time.Duration, text string) {
 // state is everything crashcart must put back.
 func (m *machine) state(t *testing.T) string {
 	t.Helper()
-	return m.sh(t, `sysctl net.ipv4.ip_forward; sysctl -a 2>/dev/null | grep -E '\.(forwarding|accept_redirects|disable_ipv6|accept_ra|rp_filter|addr_gen_mode|use_tempaddr) = ' | grep -v veth
+	return m.sh(t, `sysctl net.ipv4.ip_forward net.ipv4.ip_dynaddr; sysctl -a 2>/dev/null | grep -E '\.(forwarding|accept_redirects|disable_ipv6|accept_ra|rp_filter|addr_gen_mode|use_tempaddr) = ' | grep -v veth
 nft -s list ruleset; cat /etc/netplan/* 2>/dev/null; nmcli -t -f NAME,UUID,FILENAME connection show | sort
 nmcli -t -f NAME,DEVICE,STATE connection show --active | grep ':activated$' | sort
 ip -4 route | sort; ip -4 -br address
 ls -A /etc/NetworkManager/dnsmasq-shared.d /etc/NetworkManager/system-connections
+ls -d /run/crashcart-* /home/tester/.local/state/crashcart/{shell,session.json} 2>/dev/null
 ps -C dnsmasq,crashcart,sudo -o args=; true`)
 }
 
@@ -417,7 +382,7 @@ func TestShare(t *testing.T) {
 	if on := m.sh(t, "cat /proc/sys/net/ipv4/conf/other0/forwarding"); on != "1\n" {
 		t.Errorf("another shared connection lost forwarding:\n%s", m.screen())
 	}
-	m.sh(t, "nmcli connection delete other; sysctl -q net.ipv4.ip_forward=0 net.ipv4.conf.all.accept_redirects=0")
+	m.sh(t, "nmcli connection delete other; sysctl -q net.ipv4.ip_forward=0 net.ipv4.ip_dynaddr=0 net.ipv4.conf.all.accept_redirects=0")
 	same(t, m, before)
 
 	// Ctrl-Z must not freeze it, and Ctrl-\ must not end it without a cleanup.
@@ -441,6 +406,12 @@ func TestShare(t *testing.T) {
 	m.crash(t, "share --iface "+port)
 	m.shows(t, 30*time.Second, "now gives out")
 	m.sh(t, "pkill -KILL -x -u tester crashcart") // the root side sees that, and ends
+	m.crash(t, "stop")
+	m.shows(t, 15*time.Second, "Cleaned up.")
+	same(t, m, before)
+	m.crash(t, "share --iface "+port)
+	m.shows(t, 30*time.Second, "now gives out")
+	m.sh(t, "pkill -KILL -x crashcart") // the root side too
 	m.crash(t, "stop")
 	m.shows(t, 15*time.Second, "Cleaned up.")
 	same(t, m, before)
@@ -555,7 +526,8 @@ until curl -sf -o /dev/null http://localhost/; do sleep 0.2; done`)
 func TestFind(t *testing.T) {
 	t.Parallel()
 	a, b := cable(t)
-	m := laptop(t, a, office, "")
+	// The user's own profile may have the name of crashcart's.
+	m := laptop(t, a, strings.Replace(office, "con-name office", "con-name crashcart", 1), "")
 	port := m.iface(t, portMAC)
 	target := start(t, "target", append(append(live(t, "1500M"), "-device", "virtio-net-pci,netdev=cable,mac="+targetMAC), b...)...)
 	target.ready(t, 2*time.Minute)
@@ -618,7 +590,7 @@ func firmware(t *testing.T, uefi bool) []string {
 		if rom := os.Getenv("BIOS_ROM"); rom != "" {
 			card += ",romfile=" + rom
 		}
-		return []string{"-boot", "n", "-device", card}
+		return []string{"-boot", "n", "-device", card, "-vga", "none"} // a machine without a screen
 	}
 	vars, err := os.ReadFile(ovmf("OVMF_VARS.4m.fd"))
 	if err != nil {
@@ -709,11 +681,101 @@ func testBoot(t *testing.T, uefi bool) {
 		}
 		return err
 	})
-	time.Sleep(2 * time.Second) // for the screenshot
-	target.screenshot(t, "installer")
+	if uefi {
+		time.Sleep(2 * time.Second) // for the screenshot
+		target.screenshot(t, "installer")
+	}
+	m.logIn(t)
 	t.Logf("boot:\n%s\n%s", m.screen(), target.sh(t, "free -m; df -h | grep -E 'archiso|airootfs'; cat /proc/cmdline"))
 	target.sh(t, "curl -sSf -m 10 -o /dev/null https://archlinux.org")
 	m.keys("C-c")
 	m.shows(t, 15*time.Second, "exit status 0")
 	same(t, m, before)
+	m.recorded(t, target, "boot")
+	m.launch(t, "shell")
+	m.shows(t, 10*time.Second, "no machine to log in to")
+}
+
+// logIn gets into the machine that boot started: with a command, a file and a
+// shell.
+func (m *machine) logIn(t *testing.T) {
+	t.Helper()
+	m.shows(t, 30*time.Second, "ready for 'crashcart shell'")
+	const ssh = "cd /home/tester && runuser -u tester -- "
+	if out := m.sh(t, ssh+`crashcart shell 'echo "$(id -un)@$(uname -n)"; exit 7' || echo "status $?"`); out != "root@archiso\nstatus 7\n" {
+		t.Errorf("a command: %q", out)
+	}
+	m.sh(t, `echo hello >/tmp/file`)
+	if out := m.sh(t, ssh+`scp -q -F /home/tester/.local/state/crashcart/shell/ssh_config /tmp/file target:/tmp/ && `+ssh+`crashcart shell cat /tmp/file`); out != "hello\n" {
+		t.Errorf("a file: %q", out)
+	}
+	m.sh(t, "runuser -u tester -- tmux new-window 'crashcart shell; echo \"exit status $?\"; sleep 10000'")
+	m.shows(t, 15*time.Second, "root@archiso")
+	m.keys("'tty; exit 3'", "Enter")
+	m.shows(t, 15*time.Second, "/dev/pts/")
+	m.shows(t, 15*time.Second, "exit status 3")
+	m.sh(t, "runuser -u tester -- tmux kill-window")
+}
+
+// recorded checks the recording of the last session, also with the tcpdump that
+// is on the Arch ISO.
+func (m *machine) recorded(t *testing.T, target *machine, command string) {
+	t.Helper()
+	out := m.sh(t, "base64 -w 0 $(ls /home/tester/.local/state/crashcart/recordings/"+command+"-*.pcapng | tail -n 1)")
+	b, err := base64.StdEncoding.DecodeString(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := ft.Recording(b)
+	if err != nil {
+		t.Error(err)
+	}
+	asks, offers := 0, 0
+	var said []string
+	for _, e := range entries {
+		if e.Frame == nil {
+			said = append(said, e.Message)
+		} else if f, ok := frame.Parse(e.Frame); !ok {
+			t.Errorf("recorded %x", e.Frame)
+		} else if d, ok := frame.FrameDHCP(f); ok && d.Reply && e.Sent {
+			offers++
+		} else if ok {
+			asks++
+		}
+	}
+	if asks == 0 || offers == 0 || said[len(said)-1] != "Ended: context canceled" {
+		t.Errorf("%d DHCP requests and %d answers in it", asks, offers)
+	}
+	t.Logf("recorded %d bytes, %d entries, with these messages:\n%s", len(b), len(entries), strings.Join(said, "\n"))
+	target.sh(t, "base64 -d >/tmp/x.pcapng <<<"+out[:min(len(out), 80_000)/4*4]+"; tcpdump -n -r /tmp/x.pcapng 2>&1 | grep -q 'BOOTP/DHCP, Reply'")
+}
+
+// TestOffline downloads what boot needs, over a connection that breaks, and
+// boots a machine once there is no internet.
+func TestOffline(t *testing.T) {
+	t.Parallel()
+	a, b := cable(t)
+	m := laptop(t, a, office, "")
+	m.launch(t, "fetch")
+	m.shows(t, 5*time.Minute, ".iso: 1")
+	m.monitor(t, "set_link wan off")
+	time.Sleep(45 * time.Second)
+	m.monitor(t, "set_link wan on")
+	m.shows(t, 20*time.Minute, "exit status 0")
+	m.shows(t, time.Second, "'crashcart boot' has all it needs, also without internet")
+	t.Logf("fetch:\n%s", m.screen())
+	m.launch(t, "fetch")
+	m.shows(t, time.Minute, "exit status 0") // there already
+
+	m.monitor(t, "set_link wan off")
+	m.launch(t, "fetch")
+	m.shows(t, 2*time.Minute, "exit status 1")
+	m.crash(t, "boot --iface "+m.iface(t, portMAC))
+	m.shows(t, 2*time.Minute, "now gives out addresses")
+	start(t, "target", append(append([]string{"-m", "4G"}, firmware(t, false)...), b...)...)
+	m.shows(t, 10*time.Minute, "ready for 'crashcart shell'")
+	t.Logf("boot:\n%s", m.screen())
+	m.logIn(t)
+	m.keys("C-c")
+	m.shows(t, 15*time.Second, "exit status 0")
 }

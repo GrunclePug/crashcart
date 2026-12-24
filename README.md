@@ -12,8 +12,11 @@ Plug a cable from your laptop into a machine that needs help, and crashcart give
 * **Find**: finds a device whose address nobody remembers, puts the laptop on its network, and shows how to reach its web page or SSH.
 * **Where**: shows the switch, port and VLAN behind a cable, and whether a DHCP server answers there.
 * **Boot**: network-boots the Arch ISO on a machine without a USB stick and opens the [`arcus`](https://github.com/grunclepug/arcus) installer on its screen.
+* **Shell**: logs in to the machine it booted over SSH, so that one without a screen can be repaired too.
+* **Works offline**: `crashcart fetch` downloads what `boot` needs ahead of time.
 * **Never serves a real network**: checks every cable before it gives out addresses, keeps watching while it does, and has no option to skip that.
 * **Leaves nothing behind**: uses one NetworkManager profile that only exists in memory, and puts the port back when it ends.
+* **Recordings**: keeps what the last sessions saw on the cable, to find out later why one failed.
 * **Small root part**: runs as you, and uses `sudo` only to open a raw socket on the wired port, to write one fixed file for `boot`, and to put IP forwarding back after sharing.
 * **Single static binary**: pure Go, with no libraries besides Go's own and [`rig`](https://github.com/grunclepug/rig).
 
@@ -30,7 +33,7 @@ Plug a cable from your laptop into a machine that needs help, and crashcart give
 |---|------|-------------------|
 | Every command | `networkmanager iproute2 sudo` | `network-manager iproute2 sudo` |
 | Also `share` and `boot` | `dnsmasq nftables` | `dnsmasq-base`, and `nftables` on Debian or `iptables` on Ubuntu |
-| Also `boot` | `ipxe libarchive gnupg archlinux-keyring` | `ipxe libarchive-tools gpgv archlinux-keyring` |
+| Also `boot`, `shell` and `fetch` | `ipxe libarchive gnupg archlinux-keyring openssh` | `ipxe libarchive-tools gpgv archlinux-keyring openssh-client` |
 
 Desktops come with most of these, and crashcart names any that is missing when it needs it. Nothing has to be enabled: NetworkManager starts dnsmasq itself. On Debian and Ubuntu, `dnsmasq-base` is all it takes; the `dnsmasq` package adds a DNS server that runs all the time. On Debian 13 and Ubuntu 24.04, `ipxe` also brings `grub-ipxe`, which adds iPXE to the laptop's own boot menu.
 
@@ -74,6 +77,9 @@ crashcart find                 # find a device whose address you don't know
 crashcart where                # show the switch, port and VLAN of a cable
 crashcart boot                 # boot the current Arch ISO on a bare machine
 crashcart boot archlinux.iso   # the same with an ISO you have
+crashcart shell                # log in to the machine that boot started
+crashcart shell lsblk          # or run one command there
+crashcart fetch                # download now what boot needs later
 crashcart stop                 # remove what a killed session left behind
 ```
 
@@ -87,7 +93,7 @@ There is no configuration file.
 |----------|------|---------|-------------|
 | | `--iface` | the only wired port | The port to use, for a laptop with more than one |
 | `XDG_CACHE_HOME` | | `~/.cache` | `boot` keeps the ISO's files and `arcus` in `crashcart/` there (about 1.4 GB) |
-| `XDG_STATE_HOME` | | `~/.local/state` | What was on the port before is remembered in `crashcart/` there |
+| `XDG_STATE_HOME` | | `~/.local/state` | `crashcart/` there has recordings of the last sessions, and while one runs, what was on the port before and the SSH key for `shell` |
 
 ## When it refuses
 
@@ -125,7 +131,7 @@ A device that asks for an address has none to find: `share` gives it one.
 
 ## Network boot
 
-`boot` downloads the current ISO from an Arch mirror once, checks its signature against Arch's keyring, and keeps the files. Later runs work without a connection. An ISO you name yourself is checked if its `.sig` is next to it.
+`boot` downloads the current ISO from an Arch mirror once, checks its signature against Arch's keyring, and keeps the files. Later runs work without a connection, and `crashcart fetch` does the download on its own, before you go somewhere without internet. An ISO you name yourself is checked if its `.sig` is next to it.
 
 The target needs
 
@@ -135,6 +141,24 @@ The target needs
 * at least 3 GB of RAM, because the whole ISO is loaded into it.
 
 It ends at the installer's first screen. Nothing is written to a disk until you confirm it there, on the target.
+
+### Shell
+
+The target needs no screen or keyboard for repairs. Once `boot` says it is ready, this logs in to it as root, from another terminal on the laptop:
+
+```sh
+crashcart shell
+crashcart shell journalctl -b
+scp -F ~/.local/state/crashcart/shell/ssh_config backup.tar target:/root/
+```
+
+`boot` makes an SSH key for each session, which only the machine it starts accepts, and deletes it at the end. Your own keys, SSH agent and `known_hosts` stay out of it.
+
+## When something goes wrong
+
+If a session fails, crashcart prints where its recording is. It has what crashcart said and the frames it saw and sent, in a format that Wireshark and `tcpdump` open. The last ten are kept in `~/.local/state/crashcart/recordings/`.
+
+A recording has the names and addresses of the machines on the cable, but of what they do over it only the headers. Look at it before you add it to a bug report.
 
 ## Development
 
@@ -149,6 +173,8 @@ make fmt lint vuln      # format, check, look for known vulnerabilities
 make build              # build bin/crashcart
 make clean              # remove what was built
 ```
+
+[docs/hardware.md](docs/hardware.md) lists what to try on real machines, which these tests can't replace.
 
 ## Contributing
 

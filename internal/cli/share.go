@@ -44,7 +44,7 @@ func share(ctx context.Context, u *ui, iface string, _ []string) (err error) {
 		return err
 	}
 	defer root.Close()
-	conn, err := newConn(sock)
+	conn, err := newConn(u, p, sock)
 	if err != nil {
 		return err
 	}

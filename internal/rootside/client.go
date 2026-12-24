@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -151,13 +152,15 @@ func (s *Session) ask(request string) error {
 	return nil
 }
 
-// Clean has the root side remove a drop-in a killed session left behind.
+// Clean has the root side put back what a killed one didn't.
 func Clean(ctx context.Context) error { return sudo(ctx, false, opClean) }
 
-// Leftover reports whether there is a drop-in.
+// Leftover reports whether there is something for Clean to do.
 func Leftover() bool {
-	_, err := os.Lstat(DropIn)
-	return err == nil
+	return slices.ContainsFunc([]string{DropIn, kept}, func(file string) bool {
+		_, err := os.Lstat(file)
+		return err == nil
+	})
 }
 
 // open starts the root side and receives the raw socket from it.

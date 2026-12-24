@@ -26,6 +26,7 @@ var (
 	bsdtar  = tool{program("bsdtar"), "libarchive", "libarchive-tools"}
 	gpgv    = tool{program("gpgv"), "gnupg", "gpgv"}
 	keyring = tool{func() bool { _, err := netboot.Keyring(); return err == nil }, "archlinux-keyring", "archlinux-keyring"}
+	ssh     = tool{program("ssh-keygen"), "openssh", "openssh-client"}
 	ipxe    = tool{func() bool { _, err := rootside.FindIPXE(); return err == nil }, "ipxe", "ipxe"}
 )
 
@@ -36,6 +37,11 @@ func firewall() tool {
 		return tool{program("iptables"), "", "iptables"}
 	}
 	return tool{program("nft", "iptables"), "nftables", "nftables"}
+}
+
+// bootTools is what boot uses.
+func bootTools() []tool {
+	return []tool{sudo, nmcli, ip, dnsmasq, firewall(), bsdtar, gpgv, keyring, ipxe, ssh}
 }
 
 // program looks for one of the programs, also where only root's PATH leads on
@@ -89,12 +95,16 @@ func needs(tools ...tool) error {
 
 // like reports whether this is a distribution, or one made from it.
 func like(distribution string) bool {
+	return slices.Contains(strings.Fields(release("ID")+" "+release("ID_LIKE")), distribution)
+}
+
+// release returns a value from os-release, "" if it isn't there.
+func release(key string) string {
 	b, _ := os.ReadFile(osRelease)
 	for line := range strings.Lines(string(b)) {
-		key, value, _ := strings.Cut(strings.TrimSpace(line), "=")
-		if (key == "ID" || key == "ID_LIKE") && slices.Contains(strings.Fields(strings.Trim(value, `"'`)), distribution) {
-			return true
+		if k, value, _ := strings.Cut(strings.TrimSpace(line), "="); k == key {
+			return strings.Trim(value, `"'`)
 		}
 	}
-	return false
+	return ""
 }

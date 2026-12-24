@@ -2,7 +2,7 @@
 // to them. The root side opens a raw socket on a wired port and hands it back,
 // writes and removes one fixed file that makes NetworkManager's DHCP server
 // answer network boot requests, and turns IP forwarding off again if it was off
-// before. It never reads a frame from the cable, and takes no path from the
+// before, which it remembers in another fixed file. It never reads a frame from the cable, and takes no path from the
 // user.
 package rootside
 
@@ -60,7 +60,7 @@ const (
 	opSocket = "socket" // <iface> <channel>: hand over a raw socket
 	opShare  = "share"  // <iface> <channel>: also put IP forwarding back at the end
 	opBoot   = "boot"   // <iface> <channel> <address> <port>: also write the drop-in when asked
-	opClean  = "clean"  // remove the drop-in
+	opClean  = "clean"  // do what a killed root side didn't
 )
 
 var grammar = execsys.Spec{
@@ -79,7 +79,7 @@ var channelName = regexp.MustCompile(`^crashcart-[0-9a-f]{32}$`)
 
 // Run is 'crashcart exec-system', the root side. The caller has scrubbed the
 // environment.
-func Run(args []string) error {
+func Run(args []string) (err error) {
 	cmd, err := grammar.Parse(args)
 	if err != nil {
 		return err
@@ -93,7 +93,7 @@ func Run(args []string) error {
 		return err
 	}
 	if cmd.Op == opClean {
-		return removeDropIn()
+		return errors.Join(removeDropIn(), restoreForwarding())
 	}
 	content := ""
 	if cmd.Op == opBoot {
@@ -116,11 +116,11 @@ func Run(args []string) error {
 		return err
 	}
 	defer channel.Close()
-	var before forwarding
 	if cmd.Op != opSocket {
-		if before, err = readForwarding(); err != nil {
+		if err := keepForwarding(req.iface); err != nil {
 			return err
 		}
+		defer func() { err = errors.Join(err, restoreForwarding()) }()
 	}
 	sock, err := packet.Open(p.Index)
 	if err != nil {
@@ -134,7 +134,7 @@ func Run(args []string) error {
 	if cmd.Op == opSocket {
 		return nil
 	}
-	return errors.Join(hold(channel, content), before.restore(req.iface))
+	return hold(channel, content)
 }
 
 type request struct {

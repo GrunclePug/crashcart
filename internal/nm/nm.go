@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -64,10 +65,22 @@ func Active(ctx context.Context, iface string) (string, error) {
 	if strings.HasPrefix(lines[0], "10 ") {
 		return "", fmt.Errorf("NetworkManager doesn't manage %s: something else sets it up, such as netplan or /etc/network/interfaces", iface)
 	}
-	if lines[1] == Profile {
-		return "", nil
+	if lines[1] == Profile { // maybe a saved one of the same name
+		ours, err := own(ctx)
+		if err != nil || slices.Contains(ours, lines[2]) {
+			return "", err
+		}
 	}
 	return lines[2], nil
+}
+
+// Version returns NetworkManager's version, or what is wrong with it.
+func Version(ctx context.Context) string {
+	out, err := run(ctx, "-g", "VERSION", "general", "status")
+	if err != nil {
+		return err.Error()
+	}
+	return strings.TrimSpace(out)
 }
 
 // Shared gives the port address and lets NetworkManager hand out addresses and
@@ -119,15 +132,29 @@ func up(ctx context.Context, iface string, settings ...string) error {
 var added = regexp.MustCompile(`\(([0-9a-f-]{36})\) successfully added`)
 
 // Remove deletes crashcart's profile, which also takes it off the port, and
-// reports whether there was one. A saved profile of the same name isn't
-// crashcart's and stays.
+// reports whether there was one.
 func Remove(ctx context.Context) (bool, error) {
-	out, err := run(ctx, "-t", "-e", "no", "-m", "multiline", "-f", "UUID,NAME,FILENAME", "connection", "show")
+	ours, err := own(ctx)
 	if err != nil {
 		return false, err
 	}
 	var errs []error
-	removed := false
+	for _, uuid := range ours {
+		if _, err := run(ctx, "connection", "delete", "uuid", uuid); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return len(ours) > len(errs), errors.Join(errs...)
+}
+
+// own returns the UUIDs of crashcart's profiles. A saved profile of the same
+// name isn't crashcart's.
+func own(ctx context.Context) ([]string, error) {
+	out, err := run(ctx, "-t", "-e", "no", "-m", "multiline", "-f", "UUID,NAME,FILENAME", "connection", "show")
+	if err != nil {
+		return nil, err
+	}
+	var ours []string
 	var uuid, name string
 	for line := range strings.Lines(out) {
 		field, value, _ := strings.Cut(strings.TrimSuffix(line, "\n"), ":")
@@ -136,17 +163,13 @@ func Remove(ctx context.Context) (bool, error) {
 			uuid = value
 		case "NAME":
 			name = value
+		case "FILENAME":
+			if name == Profile && unsaved(value) {
+				ours = append(ours, uuid)
+			}
 		}
-		if field != "FILENAME" || name != Profile || !unsaved(value) {
-			continue
-		}
-		if _, err := run(ctx, "connection", "delete", "uuid", uuid); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		removed = true
 	}
-	return removed, errors.Join(errs...)
+	return ours, nil
 }
 
 // Restore brings the connection that was active before back on the port, if

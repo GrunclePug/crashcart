@@ -52,12 +52,13 @@ func TestActive(t *testing.T) {
 	for _, tt := range []struct{ name, device, want, err string }{
 		{"a connection", "100 (connected)\nHome\n2222\n", "2222", ""},
 		{"none", "30 (disconnected)\n\n\n", "", ""},
-		{"its own", "100 (connected)\ncrashcart\n1111\n", "", ""},
+		{"its own", "100 (connected)\ncrashcart\n11111111-0000-0000-0000-000000000001\n", "", ""},
+		{"a saved one of that name", "100 (connected)\ncrashcart\n33333333-0000-0000-0000-000000000003\n", "33333333-0000-0000-0000-000000000003", ""},
 		{"unmanaged", "10 (unmanaged)\n\n\n", "", "doesn't manage eth0"},
 		{"nonsense", "what\n", "", "unexpected answer"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			stub(t, tt.device, "")
+			stub(t, tt.device, ours+others)
 			got, err := Active(context.Background(), "eth0")
 			if got != tt.want || (err == nil) != (tt.err == "") || err != nil && !strings.Contains(err.Error(), tt.err) {
 				t.Errorf("got %q, %v", got, err)

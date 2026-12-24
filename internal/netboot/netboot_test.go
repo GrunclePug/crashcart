@@ -3,6 +3,7 @@ package netboot
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,9 +14,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/grunclepug/rig/selfupdate"
-
 	"github.com/grunclepug/rig/teststub"
 )
 
@@ -145,6 +146,94 @@ func TestISOOffline(t *testing.T) {
 	if err != nil || filepath.Base(dir) != "archlinux-2026.12.01-x86_64" || len(*said) != 1 {
 		t.Errorf("got %s, %v, said %q", dir, err, *said)
 	}
+	if dir, err := f.LatestISO(context.Background()); err == nil {
+		t.Errorf("%s is not the latest", dir)
+	}
+}
+
+// TestDownload goes on after a connection that breaks or stalls.
+func TestDownload(t *testing.T) {
+	defer func(a, b time.Duration) { stallTime, retryTime = a, b }(stallTime, retryTime)
+	stallTime, retryTime = 200*time.Millisecond, time.Millisecond
+	content := strings.Repeat("0123456789", 100_000)
+	half := len(content) / 2
+	for _, tt := range []struct {
+		name  string
+		serve func(w http.ResponseWriter, r *http.Request, try int)
+		tries int
+		err   string
+	}{
+		{"at once", func(w http.ResponseWriter, r *http.Request, _ int) {
+			http.ServeContent(w, r, "", time.Time{}, strings.NewReader(content))
+		}, 1, ""},
+		{"broken", func(w http.ResponseWriter, r *http.Request, try int) {
+			if try == 1 {
+				w.Header().Set("Content-Length", fmt.Sprint(len(content)))
+				io.WriteString(w, content[:half])
+				return // too early, so the server cuts the connection
+			}
+			if want := fmt.Sprintf("bytes=%d-", half); r.Header.Get("Range") != want {
+				t.Errorf("asked for %q, not %q", r.Header.Get("Range"), want)
+			}
+			http.ServeContent(w, r, "", time.Time{}, strings.NewReader(content))
+		}, 2, ""},
+		{"stalled, and from the start", func(w http.ResponseWriter, r *http.Request, try int) {
+			w.Header().Set("Content-Length", fmt.Sprint(len(content)))
+			if try == 1 {
+				io.WriteString(w, content[:half])
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+				return
+			}
+			io.WriteString(w, content) // a server that knows no ranges
+		}, 2, ""},
+		{"no answer", func(w http.ResponseWriter, r *http.Request, _ int) { <-r.Context().Done() }, maxTries, "no data for 200ms"},
+		{"overloaded", func(w http.ResponseWriter, r *http.Request, try int) {
+			if try < 3 {
+				http.Error(w, "busy", http.StatusServiceUnavailable)
+				return
+			}
+			io.WriteString(w, content)
+		}, 3, ""},
+		{"not there", func(w http.ResponseWriter, r *http.Request, _ int) { http.NotFound(w, r) }, 1, "404"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tries := 0
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				tries++
+				tt.serve(w, r, tries)
+			}))
+			defer s.Close()
+			f, _ := fetcher(t, "")
+			f.Progress = func(_ string, done, total int64) {
+				if total >= 0 && done > total {
+					t.Errorf("%d of %d", done, total)
+				}
+			}
+			file := filepath.Join(t.TempDir(), "x")
+			err := f.download(context.Background(), s.URL, file, "x")
+			if (err == nil) != (tt.err == "") || err != nil && !strings.Contains(err.Error(), tt.err) || tries != tt.tries {
+				t.Errorf("%d tries, %v", tries, err)
+			}
+			if b, _ := os.ReadFile(file); err == nil && string(b) != content {
+				t.Errorf("got %d bytes", len(b))
+			}
+		})
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	f, _ := fetcher(t, "")
+	if err := f.download(ctx, "http://192.0.2.1/", filepath.Join(t.TempDir(), "x"), ""); err != context.Canceled {
+		t.Errorf("cancelled: %v", err)
+	}
+	if _, err := os.Stat("/dev/full"); err == nil {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, content) }))
+		defer s.Close()
+		if err := f.download(context.Background(), s.URL, "/dev/full", ""); err == nil || !strings.Contains(err.Error(), "no space") {
+			t.Errorf("a full disk: %v", err)
+		}
+	}
 }
 
 func TestISORefusesBadSignature(t *testing.T) {
@@ -267,10 +356,8 @@ func TestArcus(t *testing.T) {
 	}))
 	defer s.Close()
 	f, said := fetcher(t, "")
-	get := func() (string, error) {
-		return f.arcus(context.Background(), selfupdate.Config{
-			ReleaseURL: s.URL + "/latest", ChecksumsName: "sha256sums.txt", AllowHTTP: true, HTTPClient: s.Client()})
-	}
+	f.Release = selfupdate.Config{ReleaseURL: s.URL + "/latest", ChecksumsName: "sha256sums.txt", AllowHTTP: true, HTTPClient: s.Client()}
+	get := func() (string, error) { return f.Arcus(context.Background()) }
 
 	dir, err := get()
 	if err != nil {
@@ -284,8 +371,11 @@ func TestArcus(t *testing.T) {
 		t.Errorf("update: %s, %v", dir, err)
 	}
 	up = false
-	if dir, err = get(); err != nil || filepath.Base(dir) != "0.10.0" || !strings.Contains((*said)[len(*said)-1], "using the cached 0.10.0") {
+	if dir, err = get(); err != nil || filepath.Base(dir) != "0.10.0" || !strings.Contains((*said)[len(*said)-1], "Using the cached 0.10.0") {
 		t.Errorf("offline: %s, %v, said %q", dir, err, *said)
+	}
+	if dir, err = f.LatestArcus(context.Background()); err == nil {
+		t.Errorf("offline: %s is not the latest", dir)
 	}
 	up, tag, assets["arcus"] = true, "v0.11.0", "something else"
 	if dir, err = get(); err != nil || filepath.Base(dir) != "0.10.0" || !strings.Contains((*said)[len(*said)-1], "checksum") {
@@ -309,13 +399,23 @@ func TestHandler(t *testing.T) {
 	var stages []string
 	var last Stage
 	base := netip.MustParseAddrPort("10.42.0.1:40000")
-	h, err := Handler(iso, arcus, base, func(s Stage) {
-		if s.What != "" {
-			stages = append(stages, s.What)
-		} else if s.Total > 0 {
-			last = s
-		}
-	})
+	hostKey := ""
+	boot := Boot{ISO: iso, Arcus: arcus, Key: "ssh-ed25519 AAAA crashcart",
+		Report: func(s Stage) {
+			if s.What != "" {
+				stages = append(stages, s.What)
+			} else if s.Total > 0 {
+				last = s
+			}
+		},
+		HostKey: func(machine netip.Addr, key string) error {
+			if key == "bad" {
+				return errors.New("no")
+			}
+			hostKey = machine.String() + " " + key
+			return nil
+		}}
+	h, err := boot.Handler(base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +453,8 @@ func TestHandler(t *testing.T) {
 		t.Errorf("iPXE script: %d\n%s", code, script)
 	}
 	code, script = get("GET", "/start.sh", "")
-	if code != 200 || !strings.Contains(script, `"http://10.42.0.1:40000/$f"`) || !strings.Contains(script, "\n./arcus-install\n") {
+	if code != 200 || !strings.Contains(script, `"http://10.42.0.1:40000/$f"`) || !strings.Contains(script, "\n./arcus-install\n") ||
+		!strings.Contains(script, "echo 'ssh-ed25519 AAAA crashcart' >.ssh/authorized_keys") {
 		t.Errorf("start script: %d\n%s", code, script)
 	}
 	if strings.Contains(script, "-yes") || strings.Contains(script, " run") {
@@ -365,16 +466,49 @@ func TestHandler(t *testing.T) {
 		t.Errorf("stages:\n%s", got)
 	}
 
+	for body, want := range map[string]int{"key": 200, "bad": 400, strings.Repeat("x", 5000): 400} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("PUT", "/hostkey", strings.NewReader(body)))
+		if w.Code != want {
+			t.Errorf("host key %.5q: %d", body, w.Code)
+		}
+	}
+	if hostKey != "192.0.2.1 key" {
+		t.Errorf("host key %q", hostKey)
+	}
+
 	os.Remove(filepath.Join(iso, rootSigFile))
-	if h, err = Handler(iso, arcus, base, func(Stage) {}); err != nil {
+	if h, err = boot.Handler(base); err != nil {
 		t.Fatal(err)
 	}
 	if _, script := get("GET", "/boot.ipxe", ""); strings.Contains(script, "cms_verify") {
 		t.Error("asks for a signature the ISO doesn't have")
 	}
 	os.Remove(filepath.Join(arcus, "arcus"))
-	if _, err := Handler(iso, arcus, base, func(Stage) {}); err == nil {
+	if _, err := boot.Handler(base); err == nil {
 		t.Error("a missing file went unnoticed")
+	}
+	boot.Arcus = ""
+	if h, err = boot.Handler(base); err != nil {
+		t.Fatal(err)
+	}
+	if _, script := get("GET", "/start.sh", ""); strings.Contains(script, "arcus") || !strings.Contains(script, "/hostkey") {
+		t.Errorf("without arcus:\n%s", script)
+	}
+	if code, _ := get("GET", "/arcus-install", ""); code != 404 {
+		t.Errorf("without arcus: %d", code)
+	}
+}
+
+// TestStartScript has bash check the scripts.
+func TestStartScript(t *testing.T) {
+	base := netip.MustParseAddrPort("10.42.0.1:40000")
+	for _, arcus := range []bool{true, false} {
+		cmd := exec.Command("bash", "-n")
+		cmd.Stdin = strings.NewReader(startScript(base, "ssh-ed25519 AAAA crashcart", arcus))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("%v: %s", err, out)
+		}
 	}
 }
 

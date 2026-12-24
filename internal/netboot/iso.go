@@ -18,6 +18,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/grunclepug/rig/selfupdate"
 )
 
 // Mirror has the current ISO.
@@ -76,29 +78,38 @@ type Progress func(what string, done, total int64)
 type Fetcher struct {
 	Dir      string // the cache
 	Mirror   string
+	Release  selfupdate.Config // of arcus
 	Client   *http.Client
 	Progress Progress
 	Say      func(format string, args ...any)
 }
 
-// ISO returns a directory with the current ISO's network boot files,
-// downloading and checking the ISO if the cache doesn't have it. If that fails,
-// the newest cached one is used, which was checked when it came.
+// ISO is LatestISO, but if that fails the newest cached one will do: it was
+// checked when it came.
 func (f *Fetcher) ISO(ctx context.Context) (string, error) {
-	images := filepath.Join(f.Dir, "iso")
-	dir, err := f.latestISO(ctx, images)
+	dir, err := f.LatestISO(ctx)
 	if err == nil {
 		return dir, nil
 	}
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	cached := newest(images)
+	cached := newest(filepath.Join(f.Dir, "iso"))
 	if cached == "" {
+		return "", err
+	}
+	f.Say("Can't %v. Using the cached %s instead.", err, filepath.Base(cached))
+	return cached, nil
+}
+
+// LatestISO returns a directory with the current ISO's network boot files. It
+// downloads and checks the ISO if the cache doesn't have it.
+func (f *Fetcher) LatestISO(ctx context.Context) (string, error) {
+	dir, err := f.latestISO(ctx, filepath.Join(f.Dir, "iso"))
+	if err != nil {
 		return "", fmt.Errorf("get the current Arch ISO: %w", err)
 	}
-	f.Say("Can't get the current Arch ISO (%v), so using the cached %s.", err, filepath.Base(cached))
-	return cached, nil
+	return dir, nil
 }
 
 func (f *Fetcher) latestISO(ctx context.Context, images string) (string, error) {
@@ -162,11 +173,6 @@ func Clean(dir string) (bool, error) {
 // GivenISO extracts an image the user chose into the cache. Its signature is
 // checked if there is one next to it. remove deletes the files again.
 func (f *Fetcher) GivenISO(ctx context.Context, iso string) (dir string, remove func(), err error) {
-	if info, err := os.Stat(iso); err != nil {
-		return "", nil, err
-	} else if !info.Mode().IsRegular() {
-		return "", nil, fmt.Errorf("%s is not a file", iso)
-	}
 	if exists(iso + ".sig") {
 		f.Progress("checking the signature", 0, 0)
 		signer, err := verify(ctx, iso, iso+".sig")
@@ -212,7 +218,7 @@ func newest(dir string) string {
 func (f *Fetcher) currentISO(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	resp, err := f.get(ctx, f.Mirror+"sha256sums.txt")
+	resp, err := f.get(ctx, f.Mirror+"sha256sums.txt", 0)
 	if err != nil {
 		return "", err
 	}
@@ -228,56 +234,141 @@ func (f *Fetcher) currentISO(ctx context.Context) (string, error) {
 	return string(name), nil
 }
 
-func (f *Fetcher) get(ctx context.Context, url string) (*http.Response, error) {
+// get asks for url, from an offset on.
+func (f *Fetcher) get(ctx context.Context, url string, from int64) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "crashcart")
+	if from > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", from))
+	}
 	resp, err := f.Client.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode != http.StatusOK {
+	switch {
+	case resp.StatusCode == http.StatusOK:
+	case from > 0 && resp.StatusCode == http.StatusPartialContent &&
+		strings.HasPrefix(resp.Header.Get("Content-Range"), fmt.Sprintf("bytes %d-", from)):
+	default:
 		resp.Body.Close()
-		return nil, fmt.Errorf("%s: %s", url, resp.Status)
+		err := fmt.Errorf("%s: %s", url, resp.Status)
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			return nil, finalError{err}
+		}
+		return nil, err
 	}
 	return resp, nil
 }
 
-// download saves url as path, showing progress as what unless that is empty.
+// finalError is one that trying again doesn't help with.
+type finalError struct{ error }
+
+func (e finalError) Unwrap() error { return e.error }
+
+// Tests shorten these.
+var (
+	stallTime = 30 * time.Second // without data, a connection is given up
+	retryTime = 2 * time.Second
+)
+
+const maxTries = 5 // in a row that bring nothing
+
+// download saves url as path, showing progress as what unless that is empty. A
+// connection that breaks or stalls is made again, for the rest of the file.
 func (f *Fetcher) download(ctx context.Context, url, path, what string) error {
-	resp, err := f.get(ctx, url)
-	if err != nil {
-		return fmt.Errorf("download: %w", err)
-	}
-	defer resp.Body.Close()
 	out, err := os.Create(path)
 	if err != nil {
 		return err
 	}
 	defer out.Close()
-	var w io.Writer = out
-	if what != "" {
-		w = &counter{w: out, report: func(n int64) { f.Progress("downloading "+what, n, resp.ContentLength) }}
+	for tries := 0; ; {
+		before, err := out.Seek(0, io.SeekEnd)
+		if err != nil {
+			return err
+		}
+		if err = f.part(ctx, url, out, before, what); err == nil {
+			return out.Close()
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if after, _ := out.Seek(0, io.SeekEnd); after > before {
+			tries = 0
+		}
+		tries++
+		var final finalError
+		if errors.As(err, &final) || tries == maxTries {
+			return fmt.Errorf("download: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(retryTime):
+		}
 	}
-	if _, err := io.Copy(w, resp.Body); err != nil {
-		return fmt.Errorf("download %s: %w", url, err)
+}
+
+// part downloads what is missing of url, from an offset on.
+func (f *Fetcher) part(ctx context.Context, url string, out *os.File, from int64, what string) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stalled := time.AfterFunc(stallTime, func() { cancel(fmt.Errorf("%s: no data for %v", url, stallTime)) })
+	defer stalled.Stop()
+	resp, err := f.get(ctx, url, from)
+	if err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		return err
 	}
-	return out.Close()
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK && from > 0 { // the whole file again
+		if from, err = 0, out.Truncate(0); err != nil {
+			return finalError{err}
+		}
+	}
+	if _, err := out.Seek(from, io.SeekStart); err != nil {
+		return finalError{err}
+	}
+	size := resp.ContentLength
+	if size >= 0 {
+		size += from
+	}
+	w := &counter{w: out, n: from, report: func(n int64) {
+		if what != "" {
+			f.Progress("downloading "+what, n, size)
+		}
+	}, wrote: func() { stalled.Reset(stallTime) }}
+	if _, err = io.Copy(w, resp.Body); err == nil {
+		return nil
+	}
+	if w.err != nil {
+		return finalError{w.err}
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	return fmt.Errorf("%s: %w", url, err)
 }
 
 // counter reports what was written, a few times per second.
 type counter struct {
 	w      io.Writer
 	n      int64
+	err    error // the writer's
 	last   time.Time
 	report func(int64)
+	wrote  func()
 }
 
 func (c *counter) Write(b []byte) (int, error) {
 	n, err := c.w.Write(b)
 	c.n += int64(n)
+	c.err = err
+	c.wrote()
 	if time.Since(c.last) > 250*time.Millisecond {
 		c.last = time.Now()
 		c.report(c.n)

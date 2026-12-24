@@ -14,6 +14,9 @@ import (
 
 // whereAmI is 'crashcart where'.
 func whereAmI(ctx context.Context, u *ui, iface string, _ []string) error {
+	if err := needs(sudo); err != nil {
+		return err
+	}
 	p, err := port.Pick(iface)
 	if err != nil {
 		return err
@@ -23,7 +26,7 @@ func whereAmI(ctx context.Context, u *ui, iface string, _ []string) error {
 	if err != nil {
 		return err
 	}
-	conn, err := newConn(sock)
+	conn, err := newConn(u, p, sock)
 	if err != nil {
 		return err
 	}

@@ -129,6 +129,15 @@ func (p Port) Speed() int {
 	return n
 }
 
+// Driver returns the name of the port's driver, or "" if unknown.
+func (p Port) Driver() string {
+	link, err := os.Readlink(filepath.Join(sysNet, p.Name, "device", "driver"))
+	if err != nil {
+		return ""
+	}
+	return filepath.Base(link)
+}
+
 func (p Port) number(file string) (int, error) {
 	b, err := os.ReadFile(filepath.Join(sysNet, p.Name, file))
 	if err != nil {

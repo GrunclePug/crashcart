@@ -36,12 +36,19 @@ func findDevice(ctx context.Context, u *ui, iface string, _ []string) (err error
 		return err
 	}
 	defer func() { err = errors.Join(err, s.end(ctx)) }()
+	routes, err := route.Load(ctx)
+	if err != nil {
+		return err
+	}
+	if _, elsewhere := routes.Internet(p.Name); !elsewhere && routes.Default(p.Name) {
+		u.say("%s is what connects this laptop to the internet, so it is offline while this runs.", p.Name)
+	}
 	sayRoot(u, p, "")
 	sock, err := rootside.Socket(ctx, p.Name)
 	if err != nil {
 		return err
 	}
-	conn, err := newConn(sock)
+	conn, err := newConn(u, p, sock)
 	if err != nil {
 		return err
 	}

@@ -1,0 +1,143 @@
+package record
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/grunclepug/crashcart/internal/frame"
+	ft "github.com/grunclepug/crashcart/internal/frametest"
+)
+
+// chat is a frame that is only what the machine does.
+func chat(size int) []byte {
+	return ft.UDP(ft.Server, ft.Machine, netip.MustParseAddrPort("192.0.2.5:5000"), netip.MustParseAddrPort("192.0.2.1:443"),
+		bytes.Repeat([]byte("secret "), size/7))
+}
+
+func TestRecording(t *testing.T) {
+	file := recording(t)
+	if strings.Contains(string(file), "secret") {
+		t.Error("the recording has what the machine sent")
+	}
+}
+
+// TestTcpdump has another program read it.
+func TestTcpdump(t *testing.T) {
+	if _, err := exec.LookPath("tcpdump"); err != nil {
+		t.Skip("no tcpdump")
+	}
+	name := filepath.Join(t.TempDir(), "x.pcapng")
+	if err := os.WriteFile(name, recording(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("tcpdump", "-n", "-r", name).CombinedOutput()
+	if err != nil || strings.Count(string(out), "BOOTP/DHCP, Request") != 1 || !strings.Contains(string(out), "EAP") {
+		t.Errorf("tcpdump: %v\n%s", err, out)
+	}
+}
+
+// recording makes one with all there is in it, and reads it back.
+func recording(t *testing.T) []byte {
+	t.Helper()
+	var file bytes.Buffer
+	opened := 0
+	r := New("crashcart 1", func() (io.Writer, error) { opened++; return &file, nil })
+	r.Say("before")
+	if opened != 0 {
+		t.Error("the file is there before the port is")
+	}
+	r.Port("eth0", "r8169 at 1000 Mb/s")
+	discover := ft.Asks()
+	r.Frame(discover, false)
+	r.Say("two\nlines %d", 7)
+	r.Frame(ft.EAP(1), true)
+	r.Frame(chat(700), false)
+
+	got, err := ft.Recording(file.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []ft.Recorded{
+		{Message: "before"}, {Frame: discover}, {Message: "two"}, {Message: "lines 7"},
+		{Frame: ft.EAP(1), Sent: true}, {Frame: chat(700)[:headers]},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d entries", len(got))
+	}
+	for i := range want {
+		if !bytes.Equal(got[i].Frame, want[i].Frame) || got[i].Sent != want[i].Sent || got[i].Message != want[i].Message {
+			t.Errorf("entry %d: %+v", i, got[i])
+		}
+	}
+	return file.Bytes()
+}
+
+func TestTelling(t *testing.T) {
+	offer := ft.Offer(7, ft.Machine)
+	copy(offer, ft.Machine[:]) // to one machine
+	icmp := ft.RouterAdvert()
+	copy(icmp, ft.Machine[:])
+	for name, tt := range map[string]struct {
+		frame []byte
+		want  bool
+	}{
+		"DHCP to everyone": {ft.Asks(), true}, "DHCP to one": {offer, true}, "ARP": {ft.ARP(true, ft.Machine, ft.Server, "192.0.2.1", "192.0.2.5"), true},
+		"spanning tree": {ft.BPDU(), true}, "ICMPv6": {icmp, true}, "traffic": {chat(70), false}, "cut off": {[]byte{1, 2}, true},
+		"tagged traffic": {ft.Tagged(7, chat(70)), false},
+	} {
+		if got := telling(tt.frame); got != tt.want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+}
+
+// TestLimits keeps a long session's file small, and still says how it ended.
+func TestLimits(t *testing.T) {
+	var file bytes.Buffer
+	r := New("crashcart 1", func() (io.Writer, error) { return &file, nil })
+	r.Port("eth0", "")
+	for range maxTraffic + 10 {
+		r.Frame(chat(70), false)
+	}
+	got, err := ft.Recording(file.Bytes())
+	if err != nil || len(got) != maxTraffic {
+		t.Errorf("%d frames of traffic, %v", len(got), err)
+	}
+	big := make([]byte, 9000)
+	copy(big, frame.Broadcast[:])
+	for range 3000 {
+		r.Frame(big, false)
+	}
+	r.Say("the end")
+	got, err = ft.Recording(file.Bytes())
+	if err != nil || file.Len() > maxSize || got[len(got)-1].Message != "the end" {
+		t.Errorf("%d bytes, %v", file.Len(), err)
+	}
+}
+
+type broken struct{}
+
+func (broken) Write([]byte) (int, error) { return 0, errors.New("no space left") }
+
+func TestNoFile(t *testing.T) {
+	var none *Recorder
+	none.Port("eth0", "")
+	none.Frame(nil, false)
+	none.Say("x")
+	for _, open := range []func() (io.Writer, error){
+		func() (io.Writer, error) { return nil, errors.New("read-only") },
+		func() (io.Writer, error) { return broken{}, nil },
+	} {
+		r := New("crashcart 1", open)
+		r.Port("eth0", "")
+		r.Frame(ft.Asks(), false)
+		r.Say("x")
+	}
+}

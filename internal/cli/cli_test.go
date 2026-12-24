@@ -277,6 +277,75 @@ func TestDescribe(t *testing.T) {
 	}
 }
 
+// TestRecordings keeps the last sessions that had a port, and says where.
+func TestRecordings(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	dir := filepath.Join(state, "crashcart", "recordings")
+	u := &ui{out: io.Discard}
+	u.startRecording("1.2.3", []string{"boot", "x.iso"})
+	u.say("too early")
+	if said := u.endRecording(errors.New("no port")); said != "" || u.recFile != nil {
+		t.Errorf("no port, but %q", said)
+	}
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := []string{"where-20200101-000000.pcapng", "boot-20210101-000000.pcapng", "mine.pcapng"}
+	for i := range maxRecordings - 1 {
+		old = append(old, fmt.Sprintf("find-2022010%d-000000.pcapng", i+1))
+	}
+	for _, name := range old {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u = &ui{out: io.Discard}
+	u.startRecording("1.2.3", []string{"boot", "x.iso"})
+	u.say("before the port")
+	u.rec.Port("eth0", "")
+	for i := range 3 {
+		u.doing("%d%%", i)
+	}
+	said := u.endRecording(errors.New("it broke"))
+	files, _ := filepath.Glob(dir + "/*")
+	if len(files) != maxRecordings+1 || strings.Contains(strings.Join(files, " "), "-2020") || strings.Contains(strings.Join(files, " "), "-2021") {
+		t.Errorf("left: %q", files)
+	}
+	if !strings.Contains(said, u.recFile.Name()) {
+		t.Errorf("said %q", said)
+	}
+	b, err := os.ReadFile(u.recFile.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := ft.Recording(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.Message)
+	}
+	if len(got) != 5 || got[0] != "crashcart 1.2.3 boot x.iso" || !strings.Contains(got[1], "Linux ") ||
+		got[2] != "before the port" || got[3] != "0%" || got[4] != "Ended: it broke" {
+		t.Errorf("recorded %q", got)
+	}
+}
+
+// TestLogIn has nothing to log in to without a session.
+func TestLogIn(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	e := teststub.New(t)
+	e.WriteExit("ssh-keygen", 0, "", "")
+	e.PrependPATH()
+	err := run(t.Context(), []string{"shell", "--iface", "x"}, "1", &ui{out: io.Discard})
+	if err == nil || !strings.Contains(err.Error(), "no machine to log in to") {
+		t.Errorf("got %v", err)
+	}
+}
+
 // TestCleanUp brings the old connection back only if a killed session's
 // profile was still there. lo stands in for the port, as it has a link.
 func TestCleanUp(t *testing.T) {
@@ -295,6 +364,16 @@ func TestCleanUp(t *testing.T) {
 esac`)
 			e.PrependPATH()
 			t.Setenv("XDG_CACHE_HOME", t.TempDir())
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			dir, err := shellDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.found { // the way into the machine it booted
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
 			file := filepath.Join(t.TempDir(), "session.json")
 			if err := os.WriteFile(file, []byte(`{"iface":"lo","connection":"3333"}`), 0o600); err != nil {
 				t.Fatal(err)
@@ -308,6 +387,9 @@ esac`)
 			}
 			if _, err := os.Stat(file); err == nil {
 				t.Error("the file is still there")
+			}
+			if _, err := os.Stat(dir); err == nil {
+				t.Error("the SSH key is still there")
 			}
 		})
 	}

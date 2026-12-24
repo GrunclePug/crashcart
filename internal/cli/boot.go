@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/grunclepug/rig/xdg"
@@ -17,16 +18,19 @@ import (
 	"github.com/grunclepug/crashcart/internal/port"
 	"github.com/grunclepug/crashcart/internal/rootside"
 	"github.com/grunclepug/crashcart/internal/serve"
+	"github.com/grunclepug/crashcart/internal/shell"
 )
 
 // boot is 'crashcart boot'.
 func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
-	if err := needs(sudo, nmcli, ip, dnsmasq, firewall(), bsdtar, gpgv, keyring, ipxe); err != nil {
+	if err := needs(bootTools()...); err != nil {
 		return err
 	}
 	if len(args) > 0 { // before asking for a password
-		if _, err := os.Stat(args[0]); err != nil {
+		if info, err := os.Stat(args[0]); err != nil {
 			return err
+		} else if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a file", args[0])
 		}
 	}
 	p, err := port.Pick(iface)
@@ -56,19 +60,36 @@ func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
 		return err
 	}
 	defer root.Close()
-	conn, err := newConn(sock)
+	conn, err := newConn(u, p, sock)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 
-	iso, arcus, remove, err := fetch(ctx, u, args)
+	iso, arcus, remove, err := bootFiles(ctx, u, args)
 	if err != nil {
 		return err
 	}
 	defer remove()
+	dir, err := shellDir()
+	if err != nil {
+		return err
+	}
+	way, err := shell.New(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer shell.Remove(dir)
 	stages := &stages{u: u, seen: map[string]bool{}}
-	handler, err := netboot.Handler(iso, arcus, base, stages.report)
+	files := netboot.Boot{ISO: iso, Arcus: arcus, Key: way.Key, Report: stages.report,
+		HostKey: func(machine netip.Addr, key string) error {
+			if err := way.Open(machine, key); err != nil {
+				return err
+			}
+			u.say("%s: ready for 'crashcart shell' in another terminal", machine)
+			return nil
+		}}
+	handler, err := files.Handler(base)
 	if err != nil {
 		return err
 	}
@@ -76,7 +97,7 @@ func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
 	// If the web server ends, so does the session.
 	ctx2, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	go func() { cancel(netboot.Serve(ctx2, listener, http.Handler(handler))) }()
+	go func() { cancel(netboot.Serve(ctx2, listener, handler)) }()
 
 	u.say("Turn the target on and have it boot from the network (PXE), with Secure Boot off.")
 	seen := newClients(u, address)
@@ -114,14 +135,36 @@ func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
 	return err
 }
 
-// fetch gets the files to serve. remove deletes those that aren't kept.
-func fetch(ctx context.Context, u *ui, args []string) (iso, arcus string, remove func(), err error) {
-	cache, err := xdg.CacheDir("crashcart")
+// bootFiles gets the files to serve. arcus is empty if there is no way to get
+// it. remove deletes those that aren't kept.
+func bootFiles(ctx context.Context, u *ui, args []string) (iso, arcus string, remove func(), err error) {
+	f, err := fetcher(u)
 	if err != nil {
 		return "", "", nil, err
 	}
-	f := &netboot.Fetcher{
-		Dir: cache, Mirror: netboot.Mirror, Client: &http.Client{}, Say: u.say,
+	defer u.doing("")
+	if arcus, err = f.Arcus(ctx); err != nil {
+		if ctx.Err() != nil {
+			return "", "", nil, err
+		}
+		u.say("Can't %v. The target boots without arcus-install.", err)
+	}
+	remove = func() {}
+	if len(args) > 0 {
+		iso, remove, err = f.GivenISO(ctx, args[0])
+	} else {
+		iso, err = f.ISO(ctx)
+	}
+	return iso, arcus, remove, err
+}
+
+func fetcher(u *ui) (*netboot.Fetcher, error) {
+	cache, err := xdg.CacheDir("crashcart")
+	if err != nil {
+		return nil, err
+	}
+	return &netboot.Fetcher{
+		Dir: cache, Mirror: netboot.Mirror, Release: netboot.ArcusRelease, Client: &http.Client{}, Say: u.say,
 		Progress: func(what string, done, total int64) {
 			switch {
 			case total > 0:
@@ -132,18 +175,37 @@ func fetch(ctx context.Context, u *ui, args []string) (iso, arcus string, remove
 				u.doing("%s", what)
 			}
 		},
+	}, nil
+}
+
+// fetch is 'crashcart fetch': everything boot downloads, ahead of time.
+func fetch(ctx context.Context, u *ui, _ string, _ []string) error {
+	if err := needs(bootTools()...); err != nil { // while there is internet to get them
+		return err
 	}
-	defer u.doing("")
-	if arcus, err = f.Arcus(ctx); err != nil {
-		return "", "", nil, err
+	lock, _, err := takeLock()
+	if err != nil {
+		return err
 	}
-	remove = func() {}
-	if len(args) > 0 {
-		iso, remove, err = f.GivenISO(ctx, args[0])
-	} else {
-		iso, err = f.ISO(ctx)
+	defer lock.Close()
+	f, err := fetcher(u)
+	if err != nil {
+		return err
 	}
-	return iso, arcus, remove, err
+	if _, err := netboot.Clean(f.Dir); err != nil {
+		return err
+	}
+	arcus, err := f.LatestArcus(ctx)
+	if err != nil {
+		return err
+	}
+	iso, err := f.LatestISO(ctx)
+	if err != nil {
+		return err
+	}
+	u.doing("")
+	u.say("'crashcart boot' has all it needs, also without internet: %s and arcus %s.", filepath.Base(iso), filepath.Base(arcus))
+	return nil
 }
 
 // stages reports how far the target has come.

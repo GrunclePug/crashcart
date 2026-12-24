@@ -19,6 +19,7 @@ import (
 	"github.com/grunclepug/crashcart/internal/nm"
 	"github.com/grunclepug/crashcart/internal/port"
 	"github.com/grunclepug/crashcart/internal/rootside"
+	"github.com/grunclepug/crashcart/internal/shell"
 )
 
 const cleanupTimeout = 30 * time.Second
@@ -67,6 +68,7 @@ func begin(ctx context.Context, u *ui, p port.Port) (*session, error) {
 }
 
 func (s *session) start(ctx context.Context, u *ui, p port.Port) error {
+	u.rec.Say("NetworkManager %s", nm.Version(ctx))
 	if _, err := cleanUp(ctx, u, s.file); err != nil {
 		return err
 	}
@@ -146,10 +148,17 @@ func cleanUp(ctx context.Context, u *ui, file string) (bool, error) {
 	}
 	if rootside.Leftover() {
 		found = true
-		u.say("Root is needed to remove %s, which a killed session left behind.", rootside.DropIn)
+		u.say("Root is needed to put back the network settings a killed session changed.")
 		if err := rootside.Clean(ctx); err != nil {
 			return found, err
 		}
+	}
+	if dir, err := shellDir(); err == nil {
+		old, err := shell.Remove(dir)
+		if err != nil {
+			return found, err
+		}
+		found = found || old
 	}
 	if dir, err := xdg.CacheDir("crashcart"); err == nil {
 		files, err := netboot.Clean(dir)
@@ -163,6 +172,9 @@ func cleanUp(ctx context.Context, u *ui, file string) (bool, error) {
 
 // stop is 'crashcart stop'.
 func stop(ctx context.Context, u *ui, _ string, _ []string) error {
+	if err := needs(nmcli); err != nil {
+		return err
+	}
 	lock, file, err := takeLock()
 	if err != nil {
 		return err

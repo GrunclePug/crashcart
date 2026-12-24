@@ -14,9 +14,9 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    container: archlinux:latest # for its keyring and bsdtar
+    container: archlinux:latest # for its keyring
     steps:
-      - run: pacman -Syu --noconfirm --needed git go make libarchive gnupg diffutils
+      - run: pacman -Syu --noconfirm --needed git go make libarchive gnupg diffutils openssh tcpdump
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - run: make lint
@@ -35,7 +35,7 @@ jobs:
       - run: >-
           apt-get update && apt-get install -y --no-install-recommends
           ca-certificates git make gnupg network-manager iproute2 sudo dnsmasq-base
-          nftables iptables ipxe libarchive-tools gpgv archlinux-keyring
+          nftables iptables ipxe libarchive-tools gpgv archlinux-keyring openssh-client tcpdump
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:

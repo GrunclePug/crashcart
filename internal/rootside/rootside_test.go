@@ -103,21 +103,21 @@ func TestFindIPXE(t *testing.T) {
 
 // TestForwarding puts IP forwarding back after NetworkManager turned it on.
 func TestForwarding(t *testing.T) {
-	oldSysctls, oldDevices, oldPIDs := sysctls, devices, pids
-	t.Cleanup(func() { sysctls, devices, pids = oldSysctls, oldDevices, oldPIDs })
+	oldSysctls, oldDevices, oldPIDs, oldKept := sysctls, devices, pids, kept
+	t.Cleanup(func() { sysctls, devices, pids, kept = oldSysctls, oldDevices, oldPIDs, oldKept })
 	for _, tt := range []struct{ name, before, now, busy, want string }{
-		{"off before", "all=0 default=0 eth0=0 virbr0=1", "all=1 default=1 eth0=1 virbr0=1", "virbr0 bridge", "all=0 redirects=x virbr0=1"},
+		{"off before", "all=0 default=0 eth0=0 virbr0=1", "all=1 default=1 eth0=1 virbr0=1", "virbr0 bridge", "all=0 dynaddr=0 redirects=1 virbr0=1"},
 		{"a hotspot came up", "all=0 eth0=0 wlan0=0", "all=1 eth0=1 wlan0=1", "wlan0 shared", ""},
-		{"its own is still there", "all=0 eth0=0 wlan0=0", "all=1 eth0=1 wlan0=1", "eth0 shared", "all=0 redirects=x"},
-		{"on before", "all=1 eth0=1", "all=1 eth0=1", "", ""},
-		{"still off", "all=0 eth0=0", "all=0 eth0=1", "", ""}, // only the port's: NetworkManager 1.54
+		{"its own is still there", "all=0 eth0=0 wlan0=0", "all=1 eth0=1 wlan0=1", "eth0 shared", "all=0 dynaddr=0 redirects=1"},
+		{"on before", "all=1 eth0=1", "all=1 eth0=1", "", "dynaddr=0"},
+		{"still off", "all=0 eth0=0", "all=0 eth0=1", "", "dynaddr=0"}, // only the port's: NetworkManager 1.54
 		{"Docker came", "all=0 eth0=0", "all=1 eth0=1 docker0=1", "docker0 bridge", ""},
-		{"a VPN came", "all=0 eth0=0", "all=1 eth0=1 tun0=1", "", "all=0 redirects=x"},
-		{"an interface went", "all=0 eth0=0 usb0=1", "all=1 eth0=1", "", "all=0 redirects=x"},
+		{"a VPN came", "all=0 eth0=0", "all=1 eth0=1 tun0=1", "", "all=0 dynaddr=0 redirects=1"},
+		{"an interface went", "all=0 eth0=0 usb0=1", "all=1 eth0=1", "", "all=0 dynaddr=0 redirects=1"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			sysctls, devices = filepath.Join(t.TempDir(), "conf"), t.TempDir()
-			pids = filepath.Join(devices, "nm-dnsmasq-%s.pid")
+			sysctls, devices = filepath.Join(t.TempDir(), "ipv4"), t.TempDir()
+			pids, kept = filepath.Join(devices, "nm-dnsmasq-%s.pid"), filepath.Join(devices, "kept")
 			switch name, what, _ := strings.Cut(tt.busy, " "); what {
 			case "bridge":
 				if err := os.MkdirAll(filepath.Join(devices, name, "bridge"), 0o755); err != nil {
@@ -128,50 +128,64 @@ func TestForwarding(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			write := func(name, setting, value string) {
-				if err := os.MkdirAll(filepath.Join(sysctls, name), 0o755); err != nil {
+			write := func(setting, value string) {
+				file := filepath.Join(sysctls, setting)
+				if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 					t.Fatal(err)
 				}
 				// The line end tells it from what restore writes.
-				if err := os.WriteFile(filepath.Join(sysctls, name, setting), []byte(value+"\n"), 0o644); err != nil {
+				if err := os.WriteFile(file, []byte(value+"\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}
-			state := func(settings, redirects string) {
+			state := func(settings, redirects, dynamic string) {
 				os.RemoveAll(sysctls)
 				for setting := range strings.FieldsSeq(settings) {
 					name, value, _ := strings.Cut(setting, "=")
-					write(name, "forwarding", value)
+					write("conf/"+name+"/forwarding", value)
 				}
-				write("all", "accept_redirects", redirects)
+				write("conf/all/accept_redirects", redirects)
+				write("ip_dynaddr", dynamic)
 			}
-			state(tt.before, "x")
-			f, err := readForwarding()
-			if err != nil {
+			state(tt.before, "1", "0")
+			if err := keepForwarding("eth0"); err != nil || !Leftover() {
 				t.Fatal(err)
 			}
-			state(tt.now, "y")
-			if err := f.restore("eth0"); err != nil {
+			state(tt.now, "0", "1")
+			// A session after one that was killed doesn't know better.
+			if err := keepForwarding("eth0"); err != nil {
 				t.Fatal(err)
+			}
+			if err := restoreForwarding(); err != nil || Leftover() {
+				t.Fatalf("%v, or the file is still there", err)
 			}
 			var wrote []string
-			files, _ := filepath.Glob(sysctls + "/*/*")
+			for setting, name := range map[string]string{"conf/all/accept_redirects": "redirects", "ip_dynaddr": "dynaddr"} {
+				if b, _ := os.ReadFile(filepath.Join(sysctls, setting)); !strings.HasSuffix(string(b), "\n") {
+					wrote = append(wrote, name+"="+string(b))
+				}
+			}
+			files, _ := filepath.Glob(sysctls + "/conf/*/forwarding")
 			for _, file := range files {
-				b, _ := os.ReadFile(file)
-				if strings.HasSuffix(string(b), "\n") {
-					continue
+				if b, _ := os.ReadFile(file); !strings.HasSuffix(string(b), "\n") {
+					wrote = append(wrote, filepath.Base(filepath.Dir(file))+"="+string(b))
 				}
-				name := filepath.Base(filepath.Dir(file))
-				if filepath.Base(file) == "accept_redirects" {
-					name = "redirects"
-				}
-				wrote = append(wrote, name+"="+string(b))
 			}
 			slices.Sort(wrote)
 			if got := strings.Join(wrote, " "); got != tt.want {
 				t.Errorf("wrote %q, want %q", got, tt.want)
 			}
 		})
+	}
+	kept = filepath.Join(t.TempDir(), "kept")
+	if err := restoreForwarding(); err != nil {
+		t.Errorf("nothing to put back: %v", err)
+	}
+	if err := os.WriteFile(kept, []byte("nonsense"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreForwarding(); err == nil || Leftover() {
+		t.Errorf("nonsense: %v, or it is still there", err)
 	}
 }
 

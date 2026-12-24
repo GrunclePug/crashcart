@@ -29,6 +29,9 @@ Commands:
   find          find a device whose address you don't know, and reach it
   where         show the switch, port and VLAN the cable leads to
   boot [iso]    boot the Arch ISO on a bare machine and start arcus-install
+  shell [command]
+                log in to the machine that boot started, or run a command there
+  fetch         download now what boot needs, for when there is no internet
   stop          remove what a killed session left behind
 
 Options:
@@ -45,7 +48,9 @@ type usageError struct{ error }
 // Run runs a command and returns the exit status: 0 also when the user ended
 // it, 1 for a failure or a refusal, 2 for wrong usage.
 func Run(ctx context.Context, args []string, version string) int {
-	err := run(ctx, args, version, newUI())
+	u := newUI()
+	err := run(ctx, args, version, u)
+	recorded := u.endRecording(err)
 	var refusal *serve.Refusal
 	var wrong usageError
 	switch {
@@ -55,12 +60,12 @@ func Run(ctx context.Context, args []string, version string) int {
 		fmt.Fprintf(os.Stderr, "crashcart: %v\nRun 'crashcart --help' for the commands.\n", err)
 		return 2
 	case errors.As(err, &refusal):
-		fmt.Fprintf(os.Stderr, "crashcart: refusing to serve: %v\n", err)
+		fmt.Fprintf(os.Stderr, "crashcart: refusing to serve: %v\n%s", err, recorded)
 		return 1
 	case ctx.Err() != nil && onlyCancelled(err):
 		return 0
 	}
-	fmt.Fprintf(os.Stderr, "crashcart: %v\n", err)
+	fmt.Fprintf(os.Stderr, "crashcart: %v\n%s", err, recorded)
 	return 1
 }
 
@@ -90,11 +95,17 @@ func run(ctx context.Context, args []string, version string, u *ui) error {
 	case "-version", "--version", "version":
 		fmt.Println("crashcart", version)
 		return nil
+	case "shell": // all that follows is for the other machine
+		if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
+			fmt.Print(usage)
+			return nil
+		}
+		return logIn(args[1:])
 	}
 
 	name := args[0]
 	commands := map[string]func(context.Context, *ui, string, []string) error{
-		"share": share, "find": findDevice, "where": whereAmI, "boot": boot, "stop": stop,
+		"share": share, "find": findDevice, "where": whereAmI, "boot": boot, "fetch": fetch, "stop": stop,
 	}
 	command, ok := commands[name]
 	if !ok {
@@ -117,6 +128,7 @@ func run(ctx context.Context, args []string, version string, u *ui) error {
 	if os.Geteuid() == 0 {
 		return errors.New("run crashcart as yourself: it uses sudo where it needs root")
 	}
+	u.startRecording(version, args)
 	defer u.doing("")
 	return command(ctx, u, *iface, rest)
 }
@@ -160,12 +172,16 @@ func sayRoot(u *ui, p port.Port, extra string) {
 	u.say("Root is needed to see raw frames on %s%s.", p.Name, extra)
 }
 
-func newConn(f *os.File) (*packet.Conn, error) {
+// newConn wraps the port's raw socket. The recording starts here.
+func newConn(u *ui, p port.Port, f *os.File) (*packet.Conn, error) {
 	c, err := packet.New(f)
 	if err != nil {
 		f.Close()
+		return nil, err
 	}
-	return c, err
+	u.rec.Port(p.Name, fmt.Sprintf("%s at %d Mb/s", p.Driver(), p.Speed()))
+	c.Recorder = u.rec
+	return c, nil
 }
 
 // machine names a network card.
