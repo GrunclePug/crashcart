@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,7 +23,7 @@ import (
 
 // share is 'crashcart share'.
 func share(ctx context.Context, u *ui, iface string, _ []string) (err error) {
-	if err := needs("nmcli", "networkmanager", "dnsmasq", "dnsmasq", "ip", "iproute2"); err != nil {
+	if err := needs(sudo, nmcli, ip, dnsmasq, firewall); err != nil {
 		return err
 	}
 	p, err := port.Pick(iface)
@@ -38,11 +39,12 @@ func share(ctx context.Context, u *ui, iface string, _ []string) (err error) {
 	if err != nil {
 		return err
 	}
-	sayRoot(u, p, "")
-	sock, err := rootside.Socket(ctx, p.Name)
+	sayRoot(u, p, ", and to put IP forwarding back at the end")
+	sock, root, err := rootside.StartShare(ctx, p.Name)
 	if err != nil {
 		return err
 	}
+	defer root.Close()
 	conn, err := newConn(sock)
 	if err != nil {
 		return err
@@ -64,14 +66,14 @@ func pickAddress(ctx context.Context, u *ui, p port.Port) (address netip.Prefix,
 	if err != nil {
 		return address, nil, err
 	}
-	if _, ok := routes.Internet(p.Name); !ok {
+	_, online := routes.Internet(p.Name)
+	if !online {
 		if routes.Default(p.Name) {
 			return address, nil, fmt.Errorf("%s is what connects this laptop to the internet", p.Name)
 		}
 		u.say("This laptop has no internet connection to share: the machine will get an address, and nothing else.")
-	} else {
-		sayDocker(u, p)
 	}
+	sayFirewall(u, p, online)
 	subnet, err := routes.FreeSubnet(p.Name)
 	if err != nil {
 		return address, nil, err
@@ -229,12 +231,34 @@ func (c *clients) packet(p packet.Packet) {
 		machine(a.SenderMAC), a.SenderIP)
 }
 
-// sayDocker warns about Docker's firewall, which drops everything it doesn't
-// know that the laptop forwards. It outlives Docker itself, as docker0 does.
-func sayDocker(u *ui, p port.Port) {
-	if _, err := net.InterfaceByName("docker0"); err != nil {
+// ufwConf is replaced by tests.
+var ufwConf = "/etc/ufw/ufw.conf"
+
+// sayFirewall shows how to get the machine past a firewall on the laptop.
+// NetworkManager only does so itself where it uses iptables too, as on Ubuntu.
+func sayFirewall(u *ui, p port.Port, online bool) {
+	var names, rules []string
+	if b, err := os.ReadFile(ufwConf); err == nil && slices.Contains(strings.Fields(string(b)), "ENABLED=yes") {
+		names = append(names, "ufw")
+		rules = append(rules, "INPUT -i")
+	}
+	// Docker drops what it doesn't know that the laptop forwards. That
+	// outlives Docker itself, as docker0 does.
+	if _, err := net.InterfaceByName("docker0"); err == nil {
+		names = append(names, "Docker")
+	} else if len(names) == 0 {
 		return
 	}
-	u.say(`Docker's firewall keeps the machine off the internet. This lets it through until the next reboot:
-  sudo iptables -I DOCKER-USER -i %s -j ACCEPT && sudo iptables -I DOCKER-USER -o %s -j ACCEPT`, p.Name, p.Name)
+	if online {
+		rules = append(rules, "FORWARD -i", "FORWARD -o")
+	}
+	if len(rules) == 0 {
+		return
+	}
+	var commands strings.Builder
+	for _, r := range rules {
+		fmt.Fprintf(&commands, "\n  sudo iptables -I %s %s -j ACCEPT", r, p.Name)
+	}
+	u.say("The firewall of %s may block the machine. If it gets no further, this lets it through until the next reboot:%s",
+		strings.Join(names, " or "), commands.String())
 }

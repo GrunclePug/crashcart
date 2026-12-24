@@ -4,7 +4,7 @@ Turns a laptop's Ethernet port into a repair kit for machines with no screen or 
 
 ## Overview
 
-Plug a cable from your laptop into a machine that needs help, and crashcart gives it internet, finds its address, or boots the Arch ISO on it. Plugged into a wall socket or a switch instead, it tells you where that cable leads. It is for anyone who looks after servers, routers and small boards with a laptop, and ships as a single static binary for Arch Linux with NetworkManager.
+Plug a cable from your laptop into a machine that needs help, and crashcart gives it internet, finds its address, or boots the Arch ISO on it. Plugged into a wall socket or a switch instead, it tells you where that cable leads. It is for anyone who looks after servers, routers and small boards with a laptop, and ships as a single static binary for Arch Linux, Debian and Ubuntu.
 
 ## Features
 
@@ -14,20 +14,39 @@ Plug a cable from your laptop into a machine that needs help, and crashcart give
 * **Boot**: network-boots the Arch ISO on a machine without a USB stick and opens the [`arcus`](https://github.com/grunclepug/arcus) installer on its screen.
 * **Never serves a real network**: checks every cable before it gives out addresses, keeps watching while it does, and has no option to skip that.
 * **Leaves nothing behind**: uses one NetworkManager profile that only exists in memory, and puts the port back when it ends.
-* **Small root part**: runs as you, and uses `sudo` only to open a raw socket on the wired port and to write one fixed file for `boot`.
+* **Small root part**: runs as you, and uses `sudo` only to open a raw socket on the wired port to write one fixed file for `boot`, and to put IP forwarding back after sharing.
 * **Single static binary**: pure Go, with no libraries besides Go's own and [`rig`](https://github.com/grunclepug/rig).
 
 ## Installation
 
 ### Requirements
 
-* Arch Linux with NetworkManager managing the wired port, and `sudo`
-* An account that may change network settings: on Arch, one in the `wheel` group, logged in at the laptop itself
-* `dnsmasq` for `share` and `boot` (it doesn't need to be enabled: NetworkManager starts it)
-* `ipxe` for `boot`
+* The laptop: Arch Linux, Debian 13, Ubuntu 24.04 or Ubuntu 26.04 on x86-64, with NetworkManager managing the wired port
+* An account that may use `sudo` and change network settings, logged in at the laptop itself: one in the `wheel` group on Arch, or in the `sudo` group on Debian and Ubuntu
+* The packages below
 * To build from source: Go 1.27.5 or newer and Make
 
-crashcart names any missing package when it needs one.
+| | Arch | Debian and Ubuntu |
+|---|------|-------------------|
+| Every command | `networkmanager iproute2 sudo` | `network-manager iproute2 sudo` |
+| Also `share` and `boot` | `dnsmasq nftables` | `dnsmasq-base nftables` |
+| Also `boot` | `ipxe libarchive gnupg archlinux-keyring` | `ipxe libarchive-tools gpgv archlinux-keyring` |
+
+Desktops come with most of these, and crashcart names any that is missing when it needs it. Nothing has to be enabled: NetworkManager starts dnsmasq itself. On Debian and Ubuntu, `dnsmasq-base` is all it takes; the `dnsmasq` package adds a DNS server that runs all the time.
+
+### Download
+
+Each release has a static binary for x86-64. This installs the latest one, and later updates it:
+
+```sh
+VER=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/grunclepug/crashcart/releases/latest | sed 's|.*/||')
+TMP=$(mktemp -d)
+curl -fsSL "https://github.com/grunclepug/crashcart/releases/download/${VER}/SHA256SUMS" -o "$TMP/SHA256SUMS" &&
+  curl -fsSL "https://github.com/grunclepug/crashcart/releases/download/${VER}/crashcart-linux-amd64" -o "$TMP/crashcart-linux-amd64" &&
+  (cd "$TMP" && sha256sum -c SHA256SUMS) &&
+  sudo install -m 0755 -o root -g root "$TMP/crashcart-linux-amd64" /usr/local/bin/crashcart &&
+  rm -rf "$TMP"
+```
 
 ### Build
 
@@ -39,6 +58,10 @@ sudo make install    # installs to /usr/local/bin/crashcart
 ```
 
 The binary must belong to root, in a directory only root can change, because it runs a part of itself with `sudo`. `make install` takes care of that; running it from `bin/` works for `--help` only.
+
+### Ports NetworkManager doesn't manage
+
+If crashcart says that NetworkManager doesn't manage the port, something else does: systemd-networkd on Ubuntu Server, or `/etc/network/interfaces` on a Debian installed without a desktop. `nmcli device set <port> managed yes` hands the port over until the next reboot. To make that last, take the port out of `/etc/network/interfaces`, or set `renderer: NetworkManager` in netplan.
 
 ## Usage
 
@@ -85,7 +108,9 @@ The machine on the cable can reach what the laptop can: the internet, your Wi-Fi
 
 NetworkManager remembers the machines it gave an address in `/var/lib/NetworkManager/dnsmasq-<port>.leases`. That file is the one thing that stays.
 
-A firewall on the laptop that drops forwarded traffic keeps the machine offline. Docker sets up one; `share` and `boot` notice that and show the command that lets the machine through.
+NetworkManager before 1.54, as in Debian 13 and Ubuntu 24.04, turns on IP forwarding for the whole laptop to share a connection, and leaves it on. crashcart turns it off again if it was off before.
+
+A firewall on the laptop can keep the machine from getting an address, from booting or from reaching the internet. `share` and `boot` notice Docker's and `ufw`, and show the commands that let the machine through.
 
 ## Finding a device
 
@@ -97,7 +122,7 @@ A device that asks for an address has none to find: `share` gives it one.
 
 ## Network boot
 
-`boot` downloads the current ISO from an Arch mirror once, checks its signature against the pacman keyring, and keeps the files. Later runs work without a connection. An ISO you name yourself is checked if its `.sig` is next to it.
+`boot` downloads the current ISO from an Arch mirror once, checks its signature against Arch's keyring, and keeps the files. Later runs work without a connection. An ISO you name yourself is checked if its `.sig` is next to it.
 
 The target needs
 
@@ -115,6 +140,7 @@ make run ARGS="where"   # run without installing (commands that need root won't 
 make test               # unit tests
 make itest              # real frames in a network namespace, without root
 make vm-test            # everything, between virtual machines (needs qemu-base and edk2-ovmf)
+make vm-test LAPTOP=ubuntu-24.04   # with another laptop than Arch: debian-13, ubuntu-24.04 or ubuntu-26.04
 make fuzz               # fuzz the frame parsers
 make fmt lint vuln      # format, check, look for known vulnerabilities
 make build              # build bin/crashcart

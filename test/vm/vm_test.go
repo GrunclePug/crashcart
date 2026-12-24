@@ -1,8 +1,8 @@
 //go:build vmtest
 
 // Package vm tests crashcart as a whole, between two virtual machines on one
-// virtual cable: a laptop, which is the Arch ISO with NetworkManager, and a
-// target. 'make vm-test' runs it.
+// virtual cable: a laptop, which runs Arch, Debian or Ubuntu with
+// NetworkManager, and a target. 'make vm-test' runs it.
 package vm
 
 import (
@@ -146,14 +146,15 @@ func cable(t *testing.T) (laptop, target []string) {
 
 const password = "crashcart"
 
-// office is a saved profile for the wired port, which crashcart has to bring
-// back.
-const office = `[connection]\nid=office\nuuid=11111111-2222-4333-8444-555555555555\ntype=ethernet\n` +
-	`[ethernet]\nmac-address=` + portMAC + `\n[ipv4]\nmethod=manual\naddress1=192.0.2.10/24\nnever-default=true\n[ipv6]\nmethod=disabled\n`
+// office saves a profile for the wired port, which crashcart has to bring back.
+// Ubuntu keeps it in netplan's files.
+const office = "nmcli connection add type ethernet con-name office connection.uuid 11111111-2222-4333-8444-555555555555 " +
+	"ifname '*' ethernet.mac-address " + portMAC + " ipv4.method manual ipv4.addresses 192.0.2.10/24 ipv4.never-default yes ipv6.method disabled >/dev/null"
 
-// laptop boots the machine crashcart runs on. It gets the packages crashcart
-// needs, and a user who has to type a password for sudo. Its wired port has the
-// profile given, or if that is empty, the one NetworkManager makes up.
+// laptop boots the machine crashcart runs on: the Arch ISO, or what LAPTOP says.
+// It gets the packages crashcart needs, and a user who has to type a password
+// for sudo. The command profile sets up the wired port; if it is empty, the port
+// has the profile NetworkManager makes up.
 func laptop(t *testing.T, cableEnd []string, profile, packages string) *machine {
 	t.Helper()
 	settled := "2"
@@ -173,34 +174,57 @@ func laptop(t *testing.T, cableEnd []string, profile, packages string) *machine 
 	if err := os.Truncate(disk.Name(), 8<<30); err != nil {
 		t.Fatal(err)
 	}
-	args := append(live(t, "2G"), "-drive", "file="+disk.Name()+",if=virtio,format=raw,cache=unsafe", "-device", "virtio-net-pci,netdev=wan,mac="+wanMAC, "-netdev", "user,id=wan",
+	c, isCloud := distribution(t)
+	var args []string
+	if isCloud {
+		args = []string{"-m", "2G", "-drive", "file=" + c.prepared(t) + ",if=virtio,format=qcow2,snapshot=on"}
+	} else {
+		args = live(t, "2G")
+	}
+	args = append(args, "-drive", "file="+disk.Name()+",if=virtio,format=raw,cache=unsafe", "-device", "virtio-net-pci,netdev=wan,mac="+wanMAC, "-netdev", "user,id=wan",
 		"-device", "virtio-net-pci,netdev=cable,mac="+portMAC,
 		"-device", "virtio-net-pci,netdev=lan,mac="+lanMAC, "-netdev", "user,id=lan,net=10.99.0.0/24,restrict=on",
 		"-virtfs", "local,path="+filepath.Dir(arch(t).iso)+",mount_tag=iso,security_model=none,readonly=on",
 		"-virtfs", "local,path="+binDir(t)+",mount_tag=bin,security_model=none,readonly=on")
 	m := start(t, "laptop", append(args, cableEnd...)...)
 	m.ready(t, 2*time.Minute)
-	m.sh(t, `set -e
+	setup := `set -e
 mkdir -p /mnt/{iso,bin}
 for tag in iso bin; do mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 $tag /mnt/$tag; done
-until systemctl is-active -q pacman-init; do sleep 0.5; done
+install -m 755 /mnt/bin/crashcart /usr/local/bin/crashcart
+`
+	if isCloud {
+		// Ubuntu's NetworkManager uses iptables, which makes its tables when they
+		// are first used and never removes them.
+		setup += `for chain in INPUT FORWARD "POSTROUTING -t nat"; do iptables -A $chain -j ACCEPT; iptables -D $chain -j ACCEPT; done
+`
+		if packages != "" {
+			setup += `until curl -sf -o /dev/null https://archlinux.org; do sleep 0.5; done
+export DEBIAN_FRONTEND=noninteractive
+apt-get install -y -q ` + packages + ` >/tmp/apt.log 2>&1 || { tail /tmp/apt.log; exit 1; }
+`
+		}
+	} else {
+		setup += `until systemctl is-active -q pacman-init; do sleep 0.5; done
 until curl -sf -o /dev/null https://archlinux.org; do sleep 0.5; done
-pacman -Sy --noconfirm --needed networkmanager ipxe nftables `+packages+` >/tmp/pacman.log || { tail /tmp/pacman.log; exit 1; }
-install -m 755 /mnt/bin/crashcart /usr/bin/crashcart
+pacman -Sy --noconfirm --needed networkmanager ipxe nftables ` + packages + ` >/tmp/pacman.log || { tail /tmp/pacman.log; exit 1; }
 systemctl disable --now systemd-networkd.socket systemd-networkd iwd >/dev/null 2>&1 || true
-if [ -n "`+profile+`" ]; then
-	printf '%b' "`+profile+`" >/etc/NetworkManager/system-connections/office.nmconnection
-	chmod 600 /etc/NetworkManager/system-connections/office.nmconnection
-fi
-systemctl start NetworkManager
-mkfs.ext4 -q /dev/vdb
-useradd -m tester; mkdir /home/tester/.cache; mount /dev/vdb /home/tester/.cache; chown tester: /home/tester/.cache; echo tester:`+password+` | chpasswd
+useradd -m tester; echo tester:` + password + ` | chpasswd
 echo 'tester ALL=(ALL) ALL' > /etc/sudoers.d/tester
-cat > /etc/polkit-1/rules.d/50-tester.rules <<'END'
+`
+	}
+	m.sh(t, setup+`cat > /etc/polkit-1/rules.d/50-tester.rules <<'END'
 polkit.addRule(function(action, subject) {
 	if (subject.user == "tester" && action.id.indexOf("org.freedesktop.NetworkManager.") == 0) return "yes";
 });
 END
+mkfs.ext4 -q /dev/vdb
+mkdir /home/tester/.cache; mount /dev/vdb /home/tester/.cache; chown tester: /home/tester/.cache
+systemctl start NetworkManager
+if [ -n "`+profile+`" ]; then
+	`+profile+`
+	nmcli connection up office >/dev/null
+fi
 until curl -sf -o /dev/null https://archlinux.org; do sleep 0.5; done
 until [ "$(nmcli -t -f DEVICE,STATE device | grep -c '^[^l].*:connected$')" -ge `+settled+` ]; do sleep 0.5; done`)
 	return m
@@ -227,10 +251,10 @@ func (m *machine) iface(t *testing.T, mac string) string {
 func (m *machine) crash(t *testing.T, args string) {
 	t.Helper()
 	m.sh(t, `runuser -u tester -- tmux kill-server 2>/dev/null; cd /home/tester
-runuser -u tester -- env XDG_CACHE_HOME=/home/tester/.cache tmux new-session -d -x 150 -y 50 'crashcart `+args+`; echo "exit status $?"; sleep 10000'`)
+runuser -u tester -- env PATH=/usr/local/bin:/usr/bin:/bin XDG_CACHE_HOME=/home/tester/.cache tmux new-session -d -x 150 -y 50 'crashcart `+args+`; echo "exit status $?"; sleep 10000'`)
 	eventually(t, 10*time.Second, "crashcart "+args+" starts", func() error {
 		s := m.screen()
-		if strings.Contains(s, "password for tester") {
+		if strings.Contains(s, "password for tester") || strings.Contains(s, "] Password:") { // sudo, sudo-rs
 			m.keys(password, "Enter")
 			return nil
 		}
@@ -268,7 +292,7 @@ func (m *machine) shows(t *testing.T, limit time.Duration, text string) {
 func (m *machine) state(t *testing.T) string {
 	t.Helper()
 	return m.sh(t, `sysctl net.ipv4.ip_forward; sysctl -a 2>/dev/null | grep -E '\.(forwarding|disable_ipv6|accept_ra|rp_filter|addr_gen_mode|use_tempaddr) = ' | grep -v veth
-nft -s list ruleset; nmcli -t -f NAME,UUID,FILENAME connection show | sort
+nft -s list ruleset; cat /etc/netplan/* 2>/dev/null; nmcli -t -f NAME,UUID,FILENAME connection show | sort
 nmcli -t -f NAME,DEVICE,STATE connection show --active | grep ':activated$' | sort
 ip -4 route | sort; ip -4 -br address
 ls -A /etc/NetworkManager/dnsmasq-shared.d /etc/NetworkManager/system-connections
@@ -360,7 +384,7 @@ func TestShare(t *testing.T) {
 
 	m.crash(t, "share --iface "+port)
 	m.shows(t, 30*time.Second, "now gives out")
-	m.sh(t, "pkill -KILL -x crashcart")
+	m.sh(t, "pkill -KILL -x -u tester crashcart") // the root side sees that, and ends
 	m.crash(t, "stop")
 	m.shows(t, 15*time.Second, "Cleaned up.")
 	same(t, m, before)
@@ -368,31 +392,42 @@ func TestShare(t *testing.T) {
 	m.shows(t, 15*time.Second, "Nothing was left behind.")
 }
 
-// TestDocker shares past Docker's firewall, with the command crashcart shows.
-func TestDocker(t *testing.T) {
+// TestFirewall shares past Docker's firewall and ufw, with the commands
+// crashcart shows where NetworkManager doesn't get past them itself.
+func TestFirewall(t *testing.T) {
 	t.Parallel()
 	a, b := cable(t)
-	m := laptop(t, a, "", "docker")
-	m.sh(t, "systemctl start docker")
+	docker := "docker"
+	if _, isCloud := distribution(t); isCloud {
+		docker = "docker.io"
+	}
+	m := laptop(t, a, "", docker+" ufw")
+	m.sh(t, "systemctl start docker; ufw --force enable")
 	port := m.iface(t, portMAC)
 	target := start(t, "target", append(append(live(t, "1500M"), "-device", "virtio-net-pci,netdev=cable,mac="+targetMAC), b...)...)
 	target.ready(t, 2*time.Minute)
 	before := m.state(t)
 	m.crash(t, "share --iface "+port)
 	m.shows(t, 30*time.Second, "now gives out")
-	m.shows(t, 60*time.Second, targetMAC)
 	online := func() error {
 		_, err := target.try("curl -sSf -m 5 -o /dev/null https://archlinux.org")
 		return err
 	}
-	if online() == nil {
-		t.Errorf("Docker doesn't block anything")
+	var undo string
+	if !strings.HasPrefix(os.Getenv("LAPTOP"), "ubuntu") {
+		time.Sleep(20 * time.Second)
+		if strings.Contains(m.screen(), targetMAC) {
+			t.Errorf("the firewalls block nothing:\n%s", m.screen())
+		}
+		fix := strings.Join(regexp.MustCompile(`(?m)^  sudo iptables .*$`).FindAllString(m.screen(), -1), "\n")
+		t.Logf("share:\n%s", m.screen())
+		m.sh(t, fix)
+		undo = strings.ReplaceAll(fix, "-I", "-D")
 	}
-	t.Logf("share:\n%s\n%s", m.screen(), m.sh(t, "nft list ruleset"))
-	fix := regexp.MustCompile(`(?m)^  sudo iptables .*$`).FindString(m.screen())
-	m.sh(t, fix)
+	m.shows(t, 90*time.Second, targetMAC)
 	eventually(t, 15*time.Second, "the target is online", online)
-	m.sh(t, strings.ReplaceAll(fix, "-I", "-D"))
+	t.Logf("share:\n%s\n%s", m.screen(), m.sh(t, "nft list ruleset"))
+	m.sh(t, undo)
 	m.keys("C-c")
 	m.shows(t, 15*time.Second, "exit status 0")
 	same(t, m, before)
@@ -414,6 +449,23 @@ func TestRealNetwork(t *testing.T) {
 	same(t, m, before)
 	m.crash(t, "share --iface "+m.iface(t, wanMAC))
 	m.shows(t, 30*time.Second, "is what connects this laptop to the internet")
+	// A port that isn't NetworkManager's, as on a server.
+	if os.Getenv("LAPTOP") == "debian-13" {
+		m.sh(t, "printf 'iface "+lan+" inet dhcp\\n' >>/etc/network/interfaces")
+	} else {
+		m.sh(t, "printf '[keyfile]\\nunmanaged-devices=interface-name:"+lan+"\\n' >/etc/NetworkManager/conf.d/99-test.conf")
+	}
+	m.sh(t, "systemctl restart NetworkManager; nm-online -q -t 20")
+	m.crash(t, "share --iface "+lan)
+	m.shows(t, 30*time.Second, "exit status 1")
+	hint := regexp.MustCompile(`'(nmcli device set .*)'`).FindStringSubmatch(strings.ReplaceAll(m.screen(), "\n", " "))
+	if hint == nil {
+		t.Fatalf("no hint about a port that NetworkManager doesn't manage:\n%s", m.screen())
+	}
+	m.sh(t, hint[1])
+	m.crash(t, "share --iface "+lan)
+	m.shows(t, 30*time.Second, "exit status 1")
+	m.shows(t, time.Second, "refusing to serve: a DHCP server already answers")
 	m.crash(t, "where --iface "+lan)
 	m.shows(t, 80*time.Second, "exit status 0")
 	m.shows(t, time.Second, "DHCP      10.99.0.2 gives out addresses in 10.99.0.0/24")

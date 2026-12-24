@@ -24,9 +24,29 @@ jobs:
       - run: make vuln
       - run: make release
 
+  # The other systems the laptop can have, with the packages the README lists.
+  debian:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image: ["debian:13", "ubuntu:24.04", "ubuntu:26.04"]
+    container: ${{ matrix.image }}
+    steps:
+      - run: >-
+          apt-get update && apt-get install -y --no-install-recommends
+          ca-certificates git make gnupg network-manager iproute2 sudo dnsmasq-base
+          nftables ipxe libarchive-tools gpgv archlinux-keyring
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: make test
+      - run: make build && bin/crashcart --version
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test]
+    needs: [test, debian]
     runs-on: ubuntu-latest
     permissions:
       contents: write

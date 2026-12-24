@@ -42,6 +42,9 @@ FILENAME:/run/NetworkManager/system-connections/x.nmconnection
 UUID:55555555-0000-0000-0000-000000000005
 NAME:crashcart:/run/NetworkManager/system-connections/z
 FILENAME:/run/NetworkManager/system-connections/y.nmconnection
+UUID:66666666-0000-0000-0000-000000000006
+NAME:crashcart
+FILENAME:/run/NetworkManager/system-connections/netplan-NM-66666666-0000-0000-0000-000000000006.nmconnection
 `
 )
 

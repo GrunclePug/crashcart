@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -63,14 +64,107 @@ func TestRequests(t *testing.T) {
 }
 
 func TestDropIn(t *testing.T) {
-	got := dropIn(netip.MustParseAddrPort("10.42.0.1:40000"))
-	for _, want := range []string{
-		"tftp-root=/usr/share/ipxe\n", "dhcp-boot=tag:ipxe,http://10.42.0.1:40000/boot.ipxe\n",
-		"dhcp-boot=tag:!ipxe,tag:bios,ipxe.pxe\n", "dhcp-boot=tag:!ipxe,tag:uefi,x86_64/ipxe.efi\n",
+	for i, want := range [][]string{
+		{"tftp-root=/usr/share/ipxe\n", "tag:uefi,x86_64/ipxe.efi\n"},
+		{"tftp-root=/usr/lib/ipxe\n", "tag:uefi,ipxe.efi\n"},
 	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("no %q in\n%s", want, got)
+		got := dropIn(ipxes[i], netip.MustParseAddrPort("10.42.0.1:40000"))
+		for _, want := range append(want, "dhcp-boot=tag:ipxe,http://10.42.0.1:40000/boot.ipxe\n", "dhcp-boot=tag:!ipxe,tag:bios,ipxe.pxe\n") {
+			if !strings.Contains(got, want) {
+				t.Errorf("no %q in\n%s", want, got)
+			}
 		}
+	}
+}
+
+func TestFindIPXE(t *testing.T) {
+	old := ipxes
+	t.Cleanup(func() { ipxes = old })
+	dir := t.TempDir()
+	ipxes = []IPXE{{filepath.Join(dir, "a"), "ipxe.pxe", "x86_64/ipxe.efi"}, {filepath.Join(dir, "b"), "ipxe.pxe", "ipxe.efi"}}
+	if got, err := FindIPXE(); err == nil {
+		t.Errorf("found %+v", got)
+	}
+	for _, name := range []string{"a/ipxe.pxe", "b/ipxe.pxe", "b/ipxe.efi"} {
+		file := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := FindIPXE(); err != nil || got != ipxes[1] { // a has no program for UEFI
+		t.Errorf("got %+v, %v", got, err)
+	}
+}
+
+// TestForwarding puts IP forwarding back after NetworkManager turned it on.
+func TestForwarding(t *testing.T) {
+	old := sysctls
+	t.Cleanup(func() { sysctls = old })
+	for _, tt := range []struct{ name, before, now, want string }{
+		{"off before", "all=0 default=0 eth0=0 virbr0=1", "all=1 default=1 eth0=1 virbr0=1", "all=0 virbr0=1"},
+		{"on before", "all=1 eth0=1", "all=1 eth0=1", ""},
+		{"still off", "all=0 eth0=0", "all=0 eth0=1", ""}, // only the port's: NetworkManager 1.54
+		{"Docker came", "all=0 eth0=0", "all=1 eth0=1 docker0=1", ""},
+		{"an interface went", "all=0 eth0=0 usb0=1", "all=1 eth0=1", "all=0"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sysctls = t.TempDir()
+			set := func(settings string) {
+				os.RemoveAll(filepath.Join(sysctls, "conf"))
+				for setting := range strings.FieldsSeq(settings) {
+					name, value, _ := strings.Cut(setting, "=")
+					dir := filepath.Join(sysctls, "conf", name)
+					if err := os.MkdirAll(dir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					// The line end tells it from what restore writes.
+					if err := os.WriteFile(filepath.Join(dir, "forwarding"), []byte(value+"\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			set(tt.before)
+			f, err := readForwarding()
+			if err != nil {
+				t.Fatal(err)
+			}
+			set(tt.now)
+			if err := f.restore(); err != nil {
+				t.Fatal(err)
+			}
+			var wrote []string
+			files, _ := filepath.Glob(sysctls + "/conf/*/forwarding")
+			for _, file := range files {
+				if b, _ := os.ReadFile(file); !strings.HasSuffix(string(b), "\n") {
+					wrote = append(wrote, filepath.Base(filepath.Dir(file))+"="+string(b))
+				}
+			}
+			if got := strings.Join(wrote, " "); got != tt.want {
+				t.Errorf("wrote %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestHold takes no requests for a session without a drop-in, and ends with the
+// user's side.
+func TestHold(t *testing.T) {
+	ours, theirs := net.Pipe()
+	end := make(chan error, 1)
+	go func() { end <- hold(theirs, "") }()
+	ours.Close()
+	if err := <-end; err != nil {
+		t.Errorf("closed: %v", err)
+	}
+	ours, theirs = net.Pipe()
+	defer ours.Close()
+	go func() { end <- hold(theirs, "") }()
+	ours.Write([]byte(askWrite + "\n"))
+	if err := <-end; err == nil {
+		t.Error("it took a request")
 	}
 }
 

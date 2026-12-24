@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/grunclepug/rig/xdg"
@@ -22,8 +21,7 @@ import (
 
 // boot is 'crashcart boot'.
 func boot(ctx context.Context, u *ui, iface string, args []string) (err error) {
-	if err := needs("nmcli", "networkmanager", "dnsmasq", "dnsmasq", "ip", "iproute2", "bsdtar", "libarchive",
-		"gpgv", "gnupg", filepath.Join(rootside.TFTPRoot, "ipxe.pxe"), "ipxe"); err != nil {
+	if err := needs(sudo, nmcli, ip, dnsmasq, firewall, bsdtar, gpgv, keyring, ipxe); err != nil {
 		return err
 	}
 	if len(args) > 0 { // before asking for a password

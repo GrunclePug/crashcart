@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -19,8 +20,12 @@ import (
 // Profile is the name of crashcart's profile.
 const Profile = "crashcart"
 
-// runtimeDir is where NetworkManager keeps profiles that aren't saved.
-const runtimeDir = "/run/NetworkManager/"
+// unsaved reports whether a profile's file is where NetworkManager keeps those
+// that aren't saved. Ubuntu has the saved ones there too: made from netplan's
+// files, with names that say so.
+func unsaved(file string) bool {
+	return strings.HasPrefix(file, "/run/NetworkManager/") && !strings.HasPrefix(filepath.Base(file), "netplan-")
+}
 
 // run runs nmcli. It gets a process group of its own, so that Ctrl-C in the
 // terminal reaches crashcart but doesn't interrupt a cleanup.
@@ -57,7 +62,7 @@ func Active(ctx context.Context, iface string) (string, error) {
 		return "", fmt.Errorf("nmcli: unexpected answer about %s: %q", iface, out)
 	}
 	if strings.HasPrefix(lines[0], "10 ") {
-		return "", fmt.Errorf("NetworkManager doesn't manage %s", iface)
+		return "", fmt.Errorf("NetworkManager doesn't manage %s: 'nmcli device set %s managed yes' changes that until the next reboot", iface, iface)
 	}
 	if lines[1] == Profile {
 		return "", nil
@@ -132,7 +137,7 @@ func Remove(ctx context.Context) (bool, error) {
 		case "NAME":
 			name = value
 		}
-		if field != "FILENAME" || name != Profile || !strings.HasPrefix(value, runtimeDir) {
+		if field != "FILENAME" || name != Profile || !unsaved(value) {
 			continue
 		}
 		if _, err := run(ctx, "connection", "delete", "uuid", uuid); err != nil {

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -92,38 +93,55 @@ func Socket(ctx context.Context, iface string) (*os.File, error) {
 	return sock, nil
 }
 
-// Boot is the root side of a network boot session. It ends, and removes the
-// drop-in, when it is closed or this process ends.
-type Boot struct {
+// Session is the root side while a machine is served. When it is closed or this
+// process ends, it puts IP forwarding back, removes the drop-in, and ends.
+type Session struct {
 	channel *net.UnixConn
 	answers *bufio.Reader
 }
 
-// StartBoot has the root side open a raw socket on a port, and stay to write
-// and remove the drop-in, which points iPXE at server.
-func StartBoot(ctx context.Context, iface string, server netip.AddrPort) (*os.File, *Boot, error) {
-	sock, channel, err := open(ctx, true, opBoot, iface, server.Addr().String(), strconv.Itoa(int(server.Port())))
+// StartShare has the root side open a raw socket on a port and stay.
+func StartShare(ctx context.Context, iface string) (*os.File, *Session, error) {
+	return start(ctx, opShare, iface)
+}
+
+// StartBoot is StartShare for a network boot: the root side also writes and
+// removes the drop-in, which points iPXE at server.
+func StartBoot(ctx context.Context, iface string, server netip.AddrPort) (*os.File, *Session, error) {
+	return start(ctx, opBoot, iface, server.Addr().String(), strconv.Itoa(int(server.Port())))
+}
+
+func start(ctx context.Context, op, iface string, operands ...string) (*os.File, *Session, error) {
+	sock, channel, err := open(ctx, true, op, iface, operands...)
 	if err != nil {
 		return nil, nil, err
 	}
-	return sock, &Boot{channel: channel, answers: bufio.NewReader(channel)}, nil
+	return sock, &Session{channel: channel, answers: bufio.NewReader(channel)}, nil
 }
 
 // Write puts the drop-in in place.
-func (b *Boot) Write() error { return b.ask(askWrite) }
+func (s *Session) Write() error { return s.ask(askWrite) }
 
 // Remove removes the drop-in.
-func (b *Boot) Remove() error { return b.ask(askRemove) }
+func (s *Session) Remove() error { return s.ask(askRemove) }
 
-// Close ends the root side, which removes the drop-in if it is still there.
-func (b *Boot) Close() error { return b.channel.Close() }
+// Close ends the root side, and waits until it is done.
+func (s *Session) Close() error {
+	defer s.channel.Close()
+	if err := s.channel.CloseWrite(); err != nil {
+		return err
+	}
+	s.channel.SetDeadline(time.Now().Add(answerTimeout))
+	_, err := io.Copy(io.Discard, s.answers)
+	return err
+}
 
-func (b *Boot) ask(request string) error {
-	b.channel.SetDeadline(time.Now().Add(answerTimeout))
-	if _, err := fmt.Fprintln(b.channel, request); err != nil {
+func (s *Session) ask(request string) error {
+	s.channel.SetDeadline(time.Now().Add(answerTimeout))
+	if _, err := fmt.Fprintln(s.channel, request); err != nil {
 		return fmt.Errorf("ask the root side to %s the network boot settings: %w", request, err)
 	}
-	answer, err := b.answers.ReadString('\n')
+	answer, err := s.answers.ReadString('\n')
 	if err != nil {
 		return fmt.Errorf("ask the root side to %s the network boot settings: %w", request, err)
 	}

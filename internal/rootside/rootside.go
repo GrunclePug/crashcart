@@ -1,8 +1,9 @@
 // Package rootside holds the only things crashcart does as root, and the calls
 // to them. The root side opens a raw socket on a wired port and hands it back,
-// and writes and removes one fixed file that makes NetworkManager's DHCP server
-// answer network boot requests. It never reads a frame from the cable, and
-// takes no path from the user.
+// writes and removes one fixed file that makes NetworkManager's DHCP server
+// answer network boot requests, and turns IP forwarding off again if it was off
+// before. It never reads a frame from the cable, and takes no path from the
+// user.
 package rootside
 
 import (
@@ -15,6 +16,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"syscall"
@@ -31,13 +33,32 @@ import (
 // its directory to dnsmasq, which reads it once, when it starts.
 const DropIn = "/etc/NetworkManager/dnsmasq-shared.d/crashcart.conf"
 
-// TFTPRoot has the network boot programs of the ipxe package.
-const TFTPRoot = "/usr/share/ipxe"
+// IPXE is where a distribution's ipxe package puts the network boot programs.
+type IPXE struct{ root, bios, uefi string }
+
+// The two layouts. Tests replace them.
+var ipxes = []IPXE{
+	{"/usr/share/ipxe", "ipxe.pxe", "x86_64/ipxe.efi"}, // Arch
+	{"/usr/lib/ipxe", "ipxe.pxe", "ipxe.efi"},          // Debian, Ubuntu
+}
+
+// FindIPXE returns the installed one.
+func FindIPXE() (IPXE, error) {
+	for _, i := range ipxes {
+		_, bios := os.Stat(filepath.Join(i.root, i.bios))
+		_, uefi := os.Stat(filepath.Join(i.root, i.uefi))
+		if bios == nil && uefi == nil {
+			return i, nil
+		}
+	}
+	return IPXE{}, errors.New("the ipxe package isn't installed")
+}
 
 // The operations. The protocol version changes with their arguments.
 const (
 	protocol = "1"
 	opSocket = "socket" // <iface> <channel>: hand over a raw socket
+	opShare  = "share"  // <iface> <channel>: also put IP forwarding back at the end
 	opBoot   = "boot"   // <iface> <channel> <address> <port>: also write the drop-in when asked
 	opClean  = "clean"  // remove the drop-in
 )
@@ -46,6 +67,7 @@ var grammar = execsys.Spec{
 	Protocol: protocol,
 	Ops: map[string]execsys.OpMode{
 		opSocket: execsys.OpOperands,
+		opShare:  execsys.OpOperands,
 		opBoot:   execsys.OpOperands,
 		opClean:  execsys.OpNoOperands,
 	},
@@ -73,6 +95,14 @@ func Run(args []string) error {
 	if cmd.Op == opClean {
 		return removeDropIn()
 	}
+	content := ""
+	if cmd.Op == opBoot {
+		programs, err := FindIPXE()
+		if err != nil {
+			return err
+		}
+		content = dropIn(programs, req.server)
+	}
 
 	if err := port.CheckWired(req.iface); err != nil {
 		return err
@@ -86,6 +116,10 @@ func Run(args []string) error {
 		return err
 	}
 	defer channel.Close()
+	before, err := readForwarding()
+	if err != nil {
+		return err
+	}
 	sock, err := packet.Open(p.Index)
 	if err != nil {
 		return err
@@ -95,10 +129,10 @@ func Run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("hand over the raw socket: %w", err)
 	}
-	if cmd.Op == opBoot {
-		return holdDropIn(channel, req.server)
+	if cmd.Op == opSocket {
+		return nil
 	}
-	return nil
+	return errors.Join(hold(channel, content), before.restore())
 }
 
 type request struct {
@@ -107,7 +141,7 @@ type request struct {
 }
 
 func parseRequest(cmd execsys.Command) (request, error) {
-	want := map[string]int{opClean: 0, opSocket: 2, opBoot: 4}[cmd.Op]
+	want := map[string]int{opClean: 0, opSocket: 2, opShare: 2, opBoot: 4}[cmd.Op]
 	if len(cmd.Operands) != want {
 		return request{}, fmt.Errorf("%s takes %d operands, not %d", cmd.Op, want, len(cmd.Operands))
 	}
@@ -173,23 +207,29 @@ const (
 	askRemove = "remove"
 )
 
-// holdDropIn writes and removes the drop-in as asked, and removes it when the
-// user's side goes away, however it does, or on a signal: sudo sends one when
-// it is ended itself.
-func holdDropIn(channel io.ReadWriteCloser, server netip.AddrPort) error {
+// hold stays until the user's side goes away, however it does, or a signal
+// comes: sudo sends one when it is ended itself. Until then it writes and
+// removes the drop-in as asked; without content there is none.
+func hold(channel io.ReadWriteCloser, content string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP,
 		syscall.SIGQUIT, syscall.SIGPIPE)
 	defer stop()
 	defer context.AfterFunc(ctx, func() { channel.Close() })()
-	defer removeDropIn()
+	if content != "" {
+		defer removeDropIn()
+	}
 
 	lines := bufio.NewScanner(io.LimitReader(channel, 1<<20))
 	lines.Buffer(make([]byte, 64), 64)
 	for lines.Scan() {
 		var err error
-		switch lines.Text() {
+		request := lines.Text()
+		if content == "" {
+			request = ""
+		}
+		switch request {
 		case askWrite:
-			err = atomicfile.Write(DropIn, []byte(dropIn(server)), 0o644)
+			err = atomicfile.Write(DropIn, []byte(content), 0o644)
 		case askRemove:
 			err = removeDropIn()
 		default:
@@ -216,7 +256,7 @@ func removeDropIn() error {
 // dropIn makes dnsmasq answer network boot firmware with iPXE, and iPXE with
 // the script the user's side serves. Client architecture 0 is BIOS, 7 and 9
 // are 64-bit UEFI; iPXE identifies itself with option 175.
-func dropIn(server netip.AddrPort) string {
+func dropIn(programs IPXE, server netip.AddrPort) string {
 	return fmt.Sprintf(`# Written by crashcart boot, which removes it again. If crashcart isn't
 # running, 'crashcart stop' removes it.
 enable-tftp
@@ -226,9 +266,9 @@ dhcp-match=set:bios,option:client-arch,0
 dhcp-match=set:uefi,option:client-arch,7
 dhcp-match=set:uefi,option:client-arch,9
 dhcp-boot=tag:ipxe,http://%s/boot.ipxe
-dhcp-boot=tag:!ipxe,tag:bios,ipxe.pxe
-dhcp-boot=tag:!ipxe,tag:uefi,x86_64/ipxe.efi
-`, TFTPRoot, server)
+dhcp-boot=tag:!ipxe,tag:bios,%s
+dhcp-boot=tag:!ipxe,tag:uefi,%s
+`, programs.root, server, programs.bios, programs.uefi)
 }
 
 // answerTimeout bounds the wait for the root side once it runs. A test shortens

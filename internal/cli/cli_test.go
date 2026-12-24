@@ -46,15 +46,34 @@ func TestArguments(t *testing.T) {
 }
 
 func TestNeeds(t *testing.T) {
+	oldBin, oldRelease := sbin, osRelease
+	t.Cleanup(func() { sbin, osRelease = oldBin, oldRelease })
+	sbin, osRelease = t.TempDir(), filepath.Join(t.TempDir(), "os-release")
 	e := teststub.New(t)
 	e.WriteExit("nmcli", 0, "", "")
 	e.IsolatePATH()
-	if err := needs("nmcli", "networkmanager"); err != nil {
-		t.Error(err)
+	for release, want := range map[string]string{
+		"ID=arch\n": "sudo pacman -S --needed dnsmasq libarchive",
+		"PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nID=debian\n": "sudo apt install dnsmasq-base libarchive-tools",
+		"ID=ubuntu\nID_LIKE=debian\n":                               "sudo apt install dnsmasq-base libarchive-tools",
+		"ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n":                 "sudo apt install dnsmasq-base libarchive-tools",
+	} {
+		if err := os.WriteFile(osRelease, []byte(release), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := needs(nmcli); err != nil {
+			t.Error(err)
+		}
+		if err := needs(nmcli, dnsmasq, bsdtar); err == nil || !strings.HasSuffix(err.Error(), want) {
+			t.Errorf("%q: got %v", release, err)
+		}
 	}
-	err := needs("nmcli", "networkmanager", "dnsmasq", "dnsmasq", "/no/such/ipxe.pxe", "ipxe")
-	if err == nil || !strings.HasSuffix(err.Error(), "sudo pacman -S --needed dnsmasq ipxe") {
-		t.Errorf("got %v", err)
+	// Outside a Debian user's PATH.
+	if err := os.WriteFile(filepath.Join(sbin, "dnsmasq"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := needs(nmcli, dnsmasq); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -94,6 +113,29 @@ func TestUI(t *testing.T) {
 	u.say("done")
 	if b.String() != "done\n" {
 		t.Errorf("not a terminal: %q", b.String())
+	}
+}
+
+func TestFirewall(t *testing.T) {
+	defer func(old string) { ufwConf = old }(ufwConf)
+	ufwConf = filepath.Join(t.TempDir(), "ufw.conf")
+	say := func() string {
+		var b bytes.Buffer
+		sayFirewall(&ui{out: &b}, port.Port{Name: "eth0"}, true)
+		return b.String()
+	}
+	const input = "\n  sudo iptables -I INPUT -i eth0 -j ACCEPT\n"
+	if err := os.WriteFile(ufwConf, []byte("# comment\nENABLED=no\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := say(); strings.Contains(got, "ufw") {
+		t.Errorf("ufw is off: %q", got)
+	}
+	if err := os.WriteFile(ufwConf, []byte("# comment\nENABLED=yes\nLOGLEVEL=low\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := say(); !strings.Contains(got, "ufw") || !strings.Contains(got, input) {
+		t.Errorf("ufw is on: %q", got)
 	}
 }
 

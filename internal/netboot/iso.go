@@ -32,11 +32,19 @@ const (
 	rootSigFile   = "arch/x86_64/airootfs.sfs.cms.sig"
 )
 
-// The pacman keyring: its keys sign the ISO too.
-const (
-	keyringFile = "/usr/share/pacman/keyrings/archlinux.gpg"
-	revokedFile = "/usr/share/pacman/keyrings/archlinux-revoked"
-)
+// keyrings are where Arch, and Debian and Ubuntu, have pacman's keyring: its
+// keys sign the ISO too.
+var keyrings = []string{"/usr/share/pacman/keyrings/archlinux.gpg", "/usr/share/keyrings/archlinux.gpg"}
+
+// Keyring returns the installed keyring.
+func Keyring() (string, error) {
+	for _, k := range keyrings {
+		if exists(k) {
+			return k, nil
+		}
+	}
+	return "", errors.New("the archlinux-keyring package isn't installed")
+}
 
 var isoName = regexp.MustCompile(`archlinux-\d{4}\.\d{2}\.\d{2}-x86_64\.iso`)
 
@@ -280,7 +288,11 @@ func (c *counter) Write(b []byte) (int, error) {
 // verify checks a detached signature against the pacman keyring and returns
 // who made it.
 func verify(ctx context.Context, file, sig string) (string, error) {
-	return verifyWith(ctx, file, sig, keyringFile, revokedFile)
+	keyring, err := Keyring()
+	if err != nil {
+		return "", fmt.Errorf("check the signature: %w", err)
+	}
+	return verifyWith(ctx, file, sig, keyring, filepath.Join(filepath.Dir(keyring), "archlinux-revoked"))
 }
 
 func verifyWith(ctx context.Context, file, sig, keyring, revoked string) (string, error) {

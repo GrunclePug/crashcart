@@ -24,7 +24,7 @@ import (
 
 // findDevice is 'crashcart find'.
 func findDevice(ctx context.Context, u *ui, iface string, _ []string) (err error) {
-	if err := needs("nmcli", "networkmanager", "ip", "iproute2"); err != nil {
+	if err := needs(sudo, nmcli, ip); err != nil {
 		return err
 	}
 	p, err := port.Pick(iface)
@@ -207,7 +207,7 @@ func usedElsewhere(routes route.Table, vital map[netip.Addr]string, subnet netip
 // for: taking one over the cable would break them.
 func vitals(routes route.Table, dev string) map[netip.Addr]string {
 	out := map[netip.Addr]string{}
-	for _, file := range []string{"/etc/resolv.conf", "/run/NetworkManager/no-stub-resolv.conf"} {
+	for _, file := range []string{"/etc/resolv.conf", "/run/NetworkManager/no-stub-resolv.conf", "/run/systemd/resolve/resolv.conf"} {
 		b, _ := os.ReadFile(file)
 		for _, a := range nameservers(string(b)) {
 			if !routes.OnlyOver(a, dev) { // or it is what the cable leads to

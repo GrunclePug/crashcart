@@ -1,5 +1,7 @@
 include config.mk
 
+LAPTOP ?= arch
+
 export CGO_ENABLED = 0
 
 SRC = $(shell find cmd internal -type f 2>/dev/null) go.mod go.sum config.mk
@@ -31,10 +33,11 @@ itest:
 	unshare --user --map-root-user --net --mount bin/itest -test.v $(ITESTFLAGS)
 
 # The whole tool between two virtual machines. Needs qemu-base and edk2-ovmf;
-# the Arch ISO is cached in ~/.cache/crashcart/vm. SCENARIOS picks tests, as in
+# images are cached in ~/.cache/crashcart/vm. LAPTOP is the laptop's system:
+# arch, debian-13, ubuntu-24.04 or ubuntu-26.04. SCENARIOS picks tests, as in
 # SCENARIOS=Share.
 vm-test: build
-	$(GO) test -tags vmtest -v -count=1 -timeout 30m -parallel 3 $(if $(SCENARIOS),-run "$(SCENARIOS)") ./test/vm
+	LAPTOP=$(LAPTOP) $(GO) test -tags vmtest -v -count=1 -timeout 30m -parallel 3 $(if $(SCENARIOS),-run "$(SCENARIOS)") ./test/vm
 
 fmt:
 	$(GO) fmt ./...

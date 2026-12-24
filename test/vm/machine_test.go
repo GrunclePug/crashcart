@@ -41,7 +41,7 @@ func ovmf(name string) string { return filepath.Join(env("OVMF", "/usr/share/edk
 func start(t *testing.T, name string, args ...string) *machine {
 	t.Helper()
 	m := &machine{name: name, dir: t.TempDir()}
-	logs := filepath.Join(cache(t), "logs", t.Name())
+	logs := filepath.Join(cache(t), "logs", env("LAPTOP", "arch"), t.Name())
 	if err := os.MkdirAll(logs, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func (m *machine) serial(t *testing.T, limit time.Duration, text string) {
 	t.Helper()
 	want := regexp.MustCompile(text)
 	eventually(t, limit, m.name+" writes "+text, func() error {
-		b, err := os.ReadFile(filepath.Join(cache(t), "logs", t.Name(), m.name+".log"))
+		b, err := os.ReadFile(filepath.Join(cache(t), "logs", env("LAPTOP", "arch"), t.Name(), m.name+".log"))
 		if err == nil && !want.Match(b) {
 			err = errors.New("it hasn't")
 		}
@@ -117,7 +117,7 @@ func (m *machine) serial(t *testing.T, limit time.Duration, text string) {
 
 // screenshot saves the machine's screen next to its log.
 func (m *machine) screenshot(t *testing.T, what string) {
-	file := filepath.Join(cache(t), "logs", t.Name(), m.name+"-"+what+".png")
+	file := filepath.Join(cache(t), "logs", env("LAPTOP", "arch"), t.Name(), m.name+"-"+what+".png")
 	if c, err := net.Dial("unix", m.dir+"/monitor"); err == nil {
 		fmt.Fprintf(c, "screendump %s -f png\n", file)
 		c.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -203,7 +203,7 @@ func (m *machine) try(command string) (string, error) {
 	}
 	defer a.conn.Close()
 	ret, err := a.call("guest-exec", map[string]any{
-		"path": "/bin/bash", "arg": []string{"-c", "exec 2>&1; export PATH=/usr/bin HOME=/root LC_ALL=C.UTF-8; " + command}, "capture-output": true,
+		"path": "/bin/bash", "arg": []string{"-c", "exec 2>&1; export PATH=/usr/local/bin:/usr/bin:/usr/sbin HOME=/root LC_ALL=C.UTF-8; " + command}, "capture-output": true,
 	})
 	if err != nil {
 		return "", err

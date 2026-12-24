@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
-	"strings"
 	"time"
 
 	"github.com/grunclepug/rig/flexflag"
@@ -121,27 +119,6 @@ func run(ctx context.Context, args []string, version string, u *ui) error {
 	}
 	defer u.doing("")
 	return command(ctx, u, *iface, rest)
-}
-
-// needs checks that the programs a command uses are installed; tools holds
-// pairs of a program (or a file) and its package.
-func needs(tools ...string) error {
-	var missing []string
-	for i := 0; i < len(tools); i += 2 {
-		var err error
-		if strings.HasPrefix(tools[i], "/") {
-			_, err = os.Stat(tools[i])
-		} else {
-			_, err = exec.LookPath(tools[i])
-		}
-		if err != nil {
-			missing = append(missing, tools[i+1])
-		}
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("missing packages; install them with: sudo pacman -S --needed %s", strings.Join(missing, " "))
-	}
-	return nil
 }
 
 // waitForLink returns once the port has a link.
